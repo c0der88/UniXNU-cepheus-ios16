@@ -55,17 +55,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Reuse the kernel built by an earlier run
+      - name: Download the prebuilt cepheus kernel from the prebuilt-kernel release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -e
           mkdir -p inputs/cepheus
-          curl -sL -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ inputs.kernel_run_id }}/artifacts" -o /tmp/arts.json
-          ID=$(python3 -c "import json;print([a['id'] for a in json.load(open('/tmp/arts.json'))['artifacts'] if a['name']=='cepheus-kernel'][0])")
-          curl -sL -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/$ID/zip" -o /tmp/k.zip
-          python3 -c "import zipfile;zipfile.ZipFile('/tmp/k.zip').extractall('inputs/cepheus')"
+          gh release download prebuilt-kernel \
+            --repo "${{ github.repository }}" \
+            --pattern kernel.macho \
+            --pattern SHA256SUMS \
+            --dir inputs/cepheus
+          (cd inputs/cepheus && sha256sum -c SHA256SUMS)
+          python3 scripts/verify-touch-kernel.py inputs/cepheus/kernel.macho
           ls -l inputs/cepheus
 
       - name: Checkout UniXNU driver (pinned)
@@ -244,6 +246,8 @@ jobs:
           if-no-files-found: error
 
       - name: Build the FAT payload (kernel + cepheus ADT)
+        env:
+          CEPHEUS_BUILD_STAMP: "cepheus-12g-v1"
         run: python3 scripts/build-payload.py
 
       - name: Pack the Android boot image
