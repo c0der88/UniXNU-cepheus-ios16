@@ -1,4 +1,5 @@
 name: ios-root-hfs
+# Enabled on c0der88/UniXNU-cepheus-ios16 for Mi 9 12GB+256GB port.
 
 # Builds the HFS+ iOS root volume that the SWEET kernel mounts from the
 # `userdata` partition (rd=ufsroot0). This needs a real Linux kernel with
