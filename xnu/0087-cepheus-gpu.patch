@@ -1,0 +1,139 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,6 +109,8 @@
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/cepheus_touch.c			standard
+ bsd/dev/cepheus_soc.c			standard
++bsd/dev/cepheus_gpu.c			standard
++bsd/dev/cepheus_gpu_vm.c		standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -853,6 +853,63 @@
+ 	}
+ }
+ 
++extern void cepheus_gpu_console(const char *line);
++extern void cepheus_gpu_tick(void);
++
++static void
++ud_gpu_cmd_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	socket_t so = NULL;
++	struct sockaddr_in sin;
++	struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
++	char buf[256];
++
++	for (;;) {
++		cepheus_gpu_tick();
++		if (!ud.configured || ud.ifp == NULL) {
++			ud_sleep_ms(100);
++			continue;
++		}
++		if (so == NULL) {
++			if (sock_socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, NULL, &so) != 0) {
++				so = NULL;
++				ud_sleep_ms(200);
++				continue;
++			}
++			bzero(&sin, sizeof(sin));
++			sin.sin_len = sizeof(sin);
++			sin.sin_family = AF_INET;
++			sin.sin_port = htons(5141);
++			sin.sin_addr.s_addr = htonl(INADDR_ANY);
++			if (sock_bind(so, (struct sockaddr *)&sin) != 0) {
++				sock_close(so);
++				so = NULL;
++				ud_sleep_ms(200);
++				continue;
++			}
++			(void)sock_setsockopt(so, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++		}
++		struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) - 1 };
++		struct msghdr msg;
++		bzero(&msg, sizeof(msg));
++		msg.msg_iov = &iov;
++		msg.msg_iovlen = 1;
++		size_t recvd = 0;
++		if (sock_receive(so, &msg, 0, &recvd) == 0 && recvd > 0) {
++			if (recvd >= sizeof(buf)) {
++				recvd = sizeof(buf) - 1;
++			}
++			buf[recvd] = '\0';
++			while (recvd > 0 && (buf[recvd - 1] == '\n' || buf[recvd - 1] == '\r')) {
++				buf[--recvd] = '\0';
++			}
++			if (buf[0] == 'g' && buf[1] == ' ') {
++				cepheus_gpu_console(buf + 2);
++			}
++		}
++	}
++}
++
+ static void
+ sweet_usb_gadget_start(vm_offset_t dwc)
+ {
+@@ -932,5 +989,8 @@
+ 	if (livelog && ud.ifp != NULL && kernel_thread_start(ud_log_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
++	if (kernel_thread_start(ud_gpu_cmd_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1847,6 +1847,10 @@
+ 	__builtin_unreachable();
+ }
+ 
++#if defined(SWEET)
++extern bool cepheus_gpu_irq(uint32_t intid);
++#endif
++
+ void
+ sleh_irq(arm_saved_state_t *state)
+ {
+@@ -1882,7 +1886,9 @@
+ 		cpu_signal_handler();
+ 	} else {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+-		if (cdp->interrupt_handler) {
++		if (cepheus_gpu_irq(intid)) {
++			/* handled: the GPU driver has masked it */
++		} else if (cdp->interrupt_handler) {
+ 			cdp->interrupt_handler(cdp->interrupt_target,
+ 			    cdp->interrupt_refCon,
+ 			    cdp->interrupt_nub,
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -15,6 +15,7 @@
+ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
++iokit/Kernel/arm/SweetMetal.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -58,6 +58,11 @@
+     "     'IOMatchCategory' = IOWatchdog;"
+     "   },"
+     "   {"
++    "     'IOClass'         = IOAcceleratorES;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IOAcceleratorES;"
++    "   },"
++    "   {"
+     "     'IOClass'         = IOCoreSurfaceRoot;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = IOCoreSurfaceRoot;"
