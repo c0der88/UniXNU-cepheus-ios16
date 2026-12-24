@@ -36,6 +36,7 @@ from pathlib import Path
 
 MAGIC = 0xED26FF3A
 CHUNK_RAW = 0xCAC1
+CHUNK_FILL = 0xCAC2
 CHUNK_DONT_CARE = 0xCAC3
 FILE_HDR_SZ = 28
 CHUNK_HDR_SZ = 12
@@ -56,7 +57,7 @@ def main():
     total_blks = (size + bs - 1) // bs
     cap_bytes = args.max_chunk_blocks * bs
 
-    n_raw = n_dc = 0
+    n_raw = n_fill = 0
     raw_bytes = 0
     zero_run = 0
     buf = bytearray()
@@ -74,13 +75,13 @@ def main():
         raw_bytes += len(buf)
         buf = bytearray()
 
-    def write_dontcare():
-        nonlocal zero_run, n_dc
-        if not zero_run:
-            return
-        out.write(struct.pack("<HHII", CHUNK_DONT_CARE, 0, zero_run, CHUNK_HDR_SZ))
-        n_dc += 1
-        zero_run = 0
+    def write_fill():
+        nonlocal zero_run, n_fill
+        while zero_run > 0:
+            run = min(zero_run, args.max_chunk_blocks)
+            out.write(struct.pack("<HHIII", CHUNK_FILL, 0, run, CHUNK_HDR_SZ + 4, 0))
+            n_fill += 1
+            zero_run -= run
 
     out.write(b"\0" * FILE_HDR_SZ)          # placeholder, patched below
 
@@ -99,8 +100,10 @@ def main():
             if blk.count(0) == bs:
                 write_raw()
                 zero_run += 1
+                if zero_run >= args.max_chunk_blocks:
+                    write_fill()
             else:
-                write_dontcare()
+                write_fill()
                 buf += blk
                 if len(buf) >= cap_bytes:
                     write_raw()
@@ -118,16 +121,15 @@ def main():
             buf = buf[:len(buf) - over * bs]
         idx = total_blks
     write_raw()
-    write_dontcare()
+    write_fill()
 
-    total_chunks = n_raw + n_dc
+    total_chunks = n_raw + n_fill
     covered = raw_bytes // bs
-    # Recompute coverage exactly: raw blocks + dont-care blocks.
+    # Recompute coverage exactly: raw blocks + fill-zero blocks.
     out.seek(0, 2)
     out_size = out.tell()
-    # dont-care blocks are implied by total_blks - raw blocks.
-    dc_blocks = total_blks - covered
-    if dc_blocks < 0:
+    fill_blocks = total_blks - covered
+    if fill_blocks < 0:
         sys.exit("error: raw blocks exceed image blocks")
 
     out.seek(0)
@@ -137,8 +139,9 @@ def main():
 
     print("sparse image: %s" % args.output)
     print("  original   : %d bytes (%.3f GiB), %d blocks" % (size, size / 1024 ** 3, total_blks))
-    print("  chunks     : %d (%d raw, %d don't-care)" % (total_chunks, n_raw, n_dc))
+    print("  chunks     : %d (%d raw, %d fill-zero)" % (total_chunks, n_raw, n_fill))
     print("  data bytes : %d (%.3f GiB)" % (raw_bytes, raw_bytes / 1024 ** 3))
+    print("  fill blocks: %d" % fill_blocks)
     print("  output size: %d bytes (%.3f GiB)" % (out_size, out_size / 1024 ** 3))
 
 

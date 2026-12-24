@@ -34,7 +34,7 @@ skip=$(( (size_bytes - BLOCKS * 4096) / 512 ))
 echo "reading $BLOCKS blocks from sector $skip" >&2
 
 adb exec-out "dd if=$part bs=512 skip=$skip count=$((BLOCKS * 8))" > "$OUT.raw"
-echo "wrote $OUT.raw ($(stat -c %s "$OUT.raw") bytes)" >&2
+echo "wrote $OUT.raw ($(wc -c < "$OUT.raw" | tr -d ' ') bytes)" >&2
 
 python3 - "$OUT.raw" "$OUT" <<'PY'
 import struct, sys
