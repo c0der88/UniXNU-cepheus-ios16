@@ -1,0 +1,16 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 360e292..caabcef 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -5377,6 +5377,11 @@ private:
+                 return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                             "argument buffer '" + ptr.argbuf_name + "' pointer load failed");
+             }
++            if (ptr.kind == PtrKind::ConstGlobalData) {
++                out = make_zero_val(res_tid);
++                if (out.is_ptr) out.ptr.is_null_or_dead_const = true;
++                return true;
++            }
+         }
+ 
+         uint32_t nc = 1, bs = 32;

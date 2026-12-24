@@ -19,6 +19,7 @@
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurfaceRef.h>
 #include <dlfcn.h>
+#include <execinfo.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <objc/message.h>
@@ -114,8 +115,12 @@ static int getMetalMode(void) {
     BOOL _liveMode;
     uint64_t _registryID;
     NmAirCompiler *_airCompiler;
+    CepheusMetalBuffer *_shaderSlabBO;
+    NSUInteger _shaderSlabOff;
+    NSLock *_shaderSlabLock;
 }
 - (instancetype)initWithAcceleratorPort:(unsigned)port;
+- (BOOL)allocShaderBytes:(size_t)len outCPU:(void **)outCPU outVA:(uint64_t *)outVA outBO:(CepheusMetalBuffer *__autoreleasing *)outBO;
 - (void)klogf:(const char *)fmt, ... __attribute__((format(printf, 1, 2)));
 - (void)logUnimp:(Class)cls sel:(SEL)sel;
 - (BOOL)allocBO:(NSUInteger)size handle:(uint32_t *)outHandle gpuVA:(uint64_t *)outVA alignedSize:(uint64_t *)outAligned;
@@ -259,6 +264,9 @@ static BOOL cepheusMapTexFormat(MTLPixelFormat fmt, uint32_t *outFmt, uint32_t *
         case MTLPixelFormatA8Unorm:         f = 0x03u; sw = 0u; sr = 0u; break; /* FMT6_8_UNORM */
         case MTLPixelFormatRG8Unorm:        f = 0x0fu; sw = 0u; sr = 0u; break; /* FMT6_8_8_UNORM */
         case MTLPixelFormatRGB10A2Unorm:    f = 0x36u; sw = 0u; sr = 0u; break; /* FMT6_10_10_10_2_UNORM */
+        case 550:                           /* MTLPixelFormatBGRA10_XR-family 32bpp */
+        case MTLPixelFormatBGR10_XR:        f = 0x36u; sw = 1u; sr = 0u; break; /* FMT6_10_10_10_2_UNORM, WXYZ */
+        case MTLPixelFormatBGR10_XR_sRGB:   f = 0x36u; sw = 1u; sr = 1u; break;
         case MTLPixelFormatRGBA16Float:     f = 0x62u; sw = 0u; sr = 0u; break; /* FMT6_16_16_16_16_FLOAT */
         case MTLPixelFormatR16Float:        f = 0x17u; sw = 0u; sr = 0u; break; /* FMT6_16_FLOAT */
         case MTLPixelFormatRG16Float:       f = 0x45u; sw = 0u; sr = 0u; break; /* FMT6_16_16_FLOAT */
@@ -408,7 +416,12 @@ CEPHEUS_SAFE_FORWARD(_device)
 @end
 
 /* ----------------------------- CepheusMetalBuffer ----------------------------- */
-@interface CepheusMetalBuffer : NSObject <MTLBuffer>
+@interface CepheusMetalBuffer : NSObject <MTLBuffer> {
+@public
+    void *_noCopyPtr;
+    NSUInteger _noCopyLen;
+    void (^_noCopyDealloc)(void *, NSUInteger);
+}
 @property (nonatomic, readonly, strong) CepheusMetalDevice *device;
 @property (nonatomic, readonly) NSUInteger length;
 @property (nonatomic, readonly) uint64_t alignedSize;
@@ -454,11 +467,19 @@ CEPHEUS_SAFE_FORWARD(_device)
     (void)state;
     return MTLPurgeableStateNonVolatile;
 }
+- (NSUInteger)protectionOptions {
+    return 0;
+}
 - (void)dealloc {
     if (_device && _boHandle) {
         [_device unmapAndFreeBO:_boHandle cpuVA:_contents];
         _boHandle = 0;
         _contents = NULL;
+    }
+    if (_noCopyDealloc && _noCopyPtr) {
+        _noCopyDealloc(_noCopyPtr, _noCopyLen);
+        _noCopyDealloc = nil;
+        _noCopyPtr = NULL;
     }
 }
 CEPHEUS_SAFE_FORWARD(_device)
@@ -484,9 +505,17 @@ CEPHEUS_SAFE_FORWARD(_device)
 @property (nonatomic, readonly) IOSurfaceRef iosurface;
 @property (nonatomic, readonly) NSUInteger iosurfacePlane;
 @property (nonatomic, readonly) void *cpuBase;
+@property (nonatomic, readonly, strong) CepheusMetalTexture *parentTexture;
+@property (nonatomic, readonly, strong) CepheusMetalBuffer *backingBuffer;
+@property (nonatomic, readonly) NSUInteger bufferOffset;
+@property (nonatomic, readonly) NSUInteger bufferBytesPerRow;
 @property (nonatomic, copy) NSString *label;
 - (instancetype)initWithDevice:(CepheusMetalDevice *)device descriptor:(MTLTextureDescriptor *)desc;
 - (instancetype)initWithDevice:(CepheusMetalDevice *)device descriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane;
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device buffer:(CepheusMetalBuffer *)buffer offset:(NSUInteger)offset descriptor:(MTLTextureDescriptor *)desc bytesPerRow:(NSUInteger)bpr;
+- (instancetype)initViewFromTexture:(CepheusMetalTexture *)parent pixelFormat:(MTLPixelFormat)fmt textureType:(MTLTextureType)tt;
+- (id)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat;
+- (id)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat textureType:(MTLTextureType)textureType levels:(NSRange)levelRange slices:(NSRange)sliceRange;
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr;
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bpr fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level;
 @end
@@ -498,7 +527,7 @@ static NSUInteger cepheusBytesPerPixel(MTLPixelFormat fmt) {
         case 30: case 31: case 32: case 33: case 34:
         case 40: case 41: case 42: case 43: return 2;
         case 110: case 111: case 112: case 113: case 114: case 115:
-        case 554: case 555: return 8;
+        case 552: case 553: return 8;
         case 123: case 124: case 125: return 16;
         default: return 4;
     }
@@ -603,6 +632,64 @@ static BOOL cepheusMapMtlFcType(MTLDataType dt, uint32_t *outType, uint32_t *out
     }
     return self;
 }
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device buffer:(CepheusMetalBuffer *)buffer offset:(NSUInteger)offset descriptor:(MTLTextureDescriptor *)desc bytesPerRow:(NSUInteger)bpr {
+    self = [super init];
+    if (!self || !buffer || !desc) return nil;
+    _device = device;
+    _backingBuffer = buffer;
+    _bufferOffset = offset;
+    _bufferBytesPerRow = bpr;
+    _textureType = desc.textureType;
+    _pixelFormat = desc.pixelFormat;
+    _width = desc.width;
+    _height = desc.height;
+    _depth = desc.depth;
+    _mipmapLevelCount = desc.mipmapLevelCount;
+    _arrayLength = desc.arrayLength;
+    _sampleCount = desc.sampleCount;
+    _usage = desc.usage;
+    _storageMode = desc.storageMode;
+    _boHandle = 0; /* owned by _backingBuffer */
+    _gpuAddress = buffer.gpuAddress + offset;
+    _bytesPerRow = (uint32_t)bpr;
+    _alignedSize = buffer.length > offset ? (buffer.length - offset) : 0;
+    _cpuBase = buffer.contents ? ((uint8_t *)buffer.contents + offset) : NULL;
+    return self;
+}
+- (id<MTLBuffer>)buffer {
+    return _backingBuffer;
+}
+- (instancetype)initViewFromTexture:(CepheusMetalTexture *)parent pixelFormat:(MTLPixelFormat)fmt textureType:(MTLTextureType)tt {
+    self = [super init];
+    if (!self || !parent) return nil;
+    _device = parent.device;
+    _parentTexture = parent;
+    _textureType = tt;
+    _pixelFormat = fmt;
+    _width = parent.width;
+    _height = parent.height;
+    _depth = parent.depth;
+    _mipmapLevelCount = parent.mipmapLevelCount;
+    _arrayLength = parent.arrayLength;
+    _sampleCount = parent.sampleCount;
+    _usage = parent.usage;
+    _storageMode = parent.storageMode;
+    _boHandle = 0; /* owned by _parentTexture */
+    _gpuAddress = parent.gpuAddress;
+    _bytesPerRow = parent.bytesPerRow;
+    _alignedSize = parent.alignedSize;
+    _cpuBase = parent.cpuBase;
+    _iosurface = parent.iosurface ? (IOSurfaceRef)CFRetain(parent.iosurface) : NULL;
+    _iosurfacePlane = parent.iosurfacePlane;
+    return self;
+}
+- (id)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat {
+    return [[CepheusMetalTexture alloc] initViewFromTexture:self pixelFormat:pixelFormat textureType:_textureType];
+}
+- (id)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat textureType:(MTLTextureType)textureType levels:(NSRange)levelRange slices:(NSRange)sliceRange {
+    (void)levelRange; (void)sliceRange;
+    return [[CepheusMetalTexture alloc] initViewFromTexture:self pixelFormat:pixelFormat textureType:textureType];
+}
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr {
     (void)level;
     uint8_t *dst = NULL;
@@ -657,10 +744,13 @@ static BOOL cepheusMapMtlFcType(MTLDataType dt, uint32_t *outType, uint32_t *out
     (void)state;
     return MTLPurgeableStateNonVolatile;
 }
+- (NSUInteger)protectionOptions {
+    return 0;
+}
 - (BOOL)packTex2DDesc:(uint32_t[16])out {
     uint32_t fmt = 0, sw = 0, sr = 0;
     if (!cepheusMapTexFormat(_pixelFormat, &fmt, &sw, &sr)) {
-        for (int k = 0; k < 16; ++k) out[k] = 0u;
+        a640_pack_null_tex_desc(out);
         return NO;
     }
     a640_pack_tex2d_desc(_gpuAddress, (uint32_t)_width, (uint32_t)_height, _bytesPerRow, fmt, sw, sr, out);
@@ -682,6 +772,18 @@ static BOOL cepheusMapMtlFcType(MTLDataType dt, uint32_t *outType, uint32_t *out
     }
 }
 CEPHEUS_SAFE_FORWARD(_device)
+@end
+
+@implementation CepheusMetalBuffer (CepheusLinearTexture)
+- (id)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage {
+    (void)bytesPerImage;
+    if (!desc) return nil;
+    return [[CepheusMetalTexture alloc] initWithDevice:_device buffer:self offset:offset descriptor:desc bytesPerRow:bytesPerRow];
+}
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow {
+    if (!desc) return nil;
+    return [[CepheusMetalTexture alloc] initWithDevice:_device buffer:self offset:offset descriptor:desc bytesPerRow:bytesPerRow];
+}
 @end
 
 /* ----------------------- CepheusMetalLibrary / Function ----------------------- */
@@ -879,6 +981,8 @@ CEPHEUS_SAFE_FORWARD(_device)
 @interface CepheusMetalComputePipelineState : NSObject <MTLComputePipelineState> {
 @public
     CepheusMetalBuffer *_shaderBO;
+    uint64_t _shaderGpuVA;
+    NSUInteger _shaderLen;
     uint32_t _instrlenBlocks;
     uint32_t _fullRegFP;
     uint32_t _halfRegFP;
@@ -946,15 +1050,27 @@ CEPHEUS_SAFE_FORWARD(_device)
 
     _device = device;
     _label = [fn.name copy];
-    NSUInteger boLen = sh.ir3_byte_count < 16384 ? 16384 : ((sh.ir3_byte_count + 4095u) & ~4095u);
-    _shaderBO = [[CepheusMetalBuffer alloc] initWithDevice:device length:boLen options:MTLResourceStorageModeShared];
-    if (!_shaderBO || !_shaderBO.contents) {
-        nm_air_shader_free(&sh);
-        if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:NM_AIR_ERR_OUT_OF_MEMORY userInfo:@{NSLocalizedDescriptionKey: @"Failed to allocate shader BO"}];
-        return nil;
+    void *dstCPU = NULL;
+    uint64_t dstVA = 0;
+    CepheusMetalBuffer *holder = nil;
+    if ([device allocShaderBytes:sh.ir3_byte_count outCPU:&dstCPU outVA:&dstVA outBO:&holder] && dstCPU) {
+        _shaderBO = holder;
+        _shaderGpuVA = dstVA;
+        _shaderLen = sh.ir3_byte_count;
+        memcpy(dstCPU, sh.ir3_bytes, sh.ir3_byte_count);
+    } else {
+        NSUInteger boLen = sh.ir3_byte_count < 16384 ? 16384 : ((sh.ir3_byte_count + 4095u) & ~4095u);
+        _shaderBO = [[CepheusMetalBuffer alloc] initWithDevice:device length:boLen options:MTLResourceStorageModeShared];
+        if (!_shaderBO || !_shaderBO.contents) {
+            nm_air_shader_free(&sh);
+            if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:NM_AIR_ERR_OUT_OF_MEMORY userInfo:@{NSLocalizedDescriptionKey: @"Failed to allocate shader BO"}];
+            return nil;
+        }
+        memset(_shaderBO.contents, 0, boLen);
+        memcpy(_shaderBO.contents, sh.ir3_bytes, sh.ir3_byte_count);
+        _shaderGpuVA = _shaderBO.gpuAddress;
+        _shaderLen = boLen;
     }
-    memset(_shaderBO.contents, 0, boLen);
-    memcpy(_shaderBO.contents, sh.ir3_bytes, sh.ir3_byte_count);
 
     const NmAirReflection *r = &sh.reflection;
     _instrlenBlocks = r->instrlen_blocks ? r->instrlen_blocks : (uint32_t)((sh.ir3_byte_count + 127u) / 128u);
@@ -1031,6 +1147,9 @@ CEPHEUS_SAFE_FORWARD(_device)
     (void)state;
     return MTLPurgeableStateNonVolatile;
 }
+- (NSUInteger)protectionOptions {
+    return 0;
+}
 CEPHEUS_SAFE_FORWARD(_device)
 @end
 
@@ -1039,6 +1158,8 @@ CEPHEUS_SAFE_FORWARD(_device)
 @public
     CepheusMetalBuffer *_vsBO;
     CepheusMetalBuffer *_fsBO;
+    uint64_t _vsGpuVA, _fsGpuVA;
+    NSUInteger _vsLen, _fsLen;
     uint32_t _vsInstrlen, _vsFullFP, _vsHalfFP, _vsBranchstack, _vsConstlen, _vsMerged;
     uint32_t _vsVtxIdReg, _vsInstIdReg, _vsImmConstOff, _vsImmWordCount;
     int32_t  _vsConstsUboIdx;
@@ -1052,6 +1173,7 @@ CEPHEUS_SAFE_FORWARD(_device)
 
     uint32_t _fsInstrlen, _fsFullFP, _fsHalfFP, _fsBranchstack, _fsConstlen, _fsMerged, _fsDoubleThreadsize;
     uint32_t _fsIjPerspPixReg, _fsMrt0Reg, _fsMrt0Half, _fsImmConstOff, _fsImmWordCount;
+    uint32_t _fsFbFetchMask, _fsCoordXYReg, _fsCoordZWReg, _fsFragCoordMask;
     int32_t  _fsConstsUboIdx;
     uint32_t _fsConstsUboOff, _fsConstsUboSize;
     BOOL     _fsUsesBindless;
@@ -1151,20 +1273,39 @@ CEPHEUS_SAFE_FORWARD(_device)
         _colorWriteMask = 0xfu;
     }
 
-    NSUInteger vsLen = vsSh.ir3_byte_count < 16384 ? 16384 : ((vsSh.ir3_byte_count + 4095u) & ~4095u);
-    NSUInteger fsLen = fsSh.ir3_byte_count < 16384 ? 16384 : ((fsSh.ir3_byte_count + 4095u) & ~4095u);
-    _vsBO = [[CepheusMetalBuffer alloc] initWithDevice:device length:vsLen options:MTLResourceStorageModeShared];
-    _fsBO = [[CepheusMetalBuffer alloc] initWithDevice:device length:fsLen options:MTLResourceStorageModeShared];
-    if (!_vsBO || !_vsBO.contents || !_fsBO || !_fsBO.contents) {
-        nm_air_shader_free(&vsSh);
-        nm_air_shader_free(&fsSh);
-        if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:NM_AIR_ERR_OUT_OF_MEMORY userInfo:@{NSLocalizedDescriptionKey: @"Failed to allocate VS/FS shader BO"}];
-        return nil;
+    void *vsCPU = NULL, *fsCPU = NULL;
+    uint64_t vsVA = 0, fsVA = 0;
+    CepheusMetalBuffer *vsHolder = nil, *fsHolder = nil;
+    if ([device allocShaderBytes:vsSh.ir3_byte_count outCPU:&vsCPU outVA:&vsVA outBO:&vsHolder] && vsCPU) {
+        _vsBO = vsHolder; _vsGpuVA = vsVA; _vsLen = vsSh.ir3_byte_count;
+        memcpy(vsCPU, vsSh.ir3_bytes, vsSh.ir3_byte_count);
+    } else {
+        NSUInteger vsLen = vsSh.ir3_byte_count < 16384 ? 16384 : ((vsSh.ir3_byte_count + 4095u) & ~4095u);
+        _vsBO = [[CepheusMetalBuffer alloc] initWithDevice:device length:vsLen options:MTLResourceStorageModeShared];
+        if (!_vsBO || !_vsBO.contents) {
+            nm_air_shader_free(&vsSh); nm_air_shader_free(&fsSh);
+            if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:NM_AIR_ERR_OUT_OF_MEMORY userInfo:@{NSLocalizedDescriptionKey: @"Failed to allocate VS shader BO"}];
+            return nil;
+        }
+        memset(_vsBO.contents, 0, vsLen);
+        memcpy(_vsBO.contents, vsSh.ir3_bytes, vsSh.ir3_byte_count);
+        _vsGpuVA = _vsBO.gpuAddress; _vsLen = vsLen;
     }
-    memset(_vsBO.contents, 0, vsLen);
-    memcpy(_vsBO.contents, vsSh.ir3_bytes, vsSh.ir3_byte_count);
-    memset(_fsBO.contents, 0, fsLen);
-    memcpy(_fsBO.contents, fsSh.ir3_bytes, fsSh.ir3_byte_count);
+    if ([device allocShaderBytes:fsSh.ir3_byte_count outCPU:&fsCPU outVA:&fsVA outBO:&fsHolder] && fsCPU) {
+        _fsBO = fsHolder; _fsGpuVA = fsVA; _fsLen = fsSh.ir3_byte_count;
+        memcpy(fsCPU, fsSh.ir3_bytes, fsSh.ir3_byte_count);
+    } else {
+        NSUInteger fsLen = fsSh.ir3_byte_count < 16384 ? 16384 : ((fsSh.ir3_byte_count + 4095u) & ~4095u);
+        _fsBO = [[CepheusMetalBuffer alloc] initWithDevice:device length:fsLen options:MTLResourceStorageModeShared];
+        if (!_fsBO || !_fsBO.contents) {
+            nm_air_shader_free(&vsSh); nm_air_shader_free(&fsSh);
+            if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:NM_AIR_ERR_OUT_OF_MEMORY userInfo:@{NSLocalizedDescriptionKey: @"Failed to allocate FS shader BO"}];
+            return nil;
+        }
+        memset(_fsBO.contents, 0, fsLen);
+        memcpy(_fsBO.contents, fsSh.ir3_bytes, fsSh.ir3_byte_count);
+        _fsGpuVA = _fsBO.gpuAddress; _fsLen = fsLen;
+    }
 
     const NmAirReflection *vr = &vsSh.reflection;
     _vsInstrlen = vr->instrlen_blocks ? vr->instrlen_blocks : (uint32_t)((vsSh.ir3_byte_count + 127u) / 128u);
@@ -1209,6 +1350,10 @@ CEPHEUS_SAFE_FORWARD(_device)
     _fsMerged = (fr->flags & NM_AIR_REFL_MERGED_REGS) ? 1u : 0u;
     _fsDoubleThreadsize = (fr->flags & NM_AIR_REFL_DOUBLE_THREADSIZE) ? 1u : 0u;
     _fsIjPerspPixReg = fr->fs_ij_regid[0];
+    _fsCoordXYReg = fr->fs_coord_xy_regid;
+    _fsCoordZWReg = fr->fs_coord_zw_regid;
+    _fsFragCoordMask = fr->fs_fragcoord_compmask;
+    _fsFbFetchMask = fr->fb_fetch_mask;
     _fsMrt0Reg = fr->fs_mrt_regid[0] & 0xffu;
     _fsMrt0Half = ((fr->fs_mrt_half_mask & 1u) || (fr->fs_mrt_regid[0] & 0x100u)) ? 1u : 0u;
     _fsConstsUboIdx = fr->consts_ubo_idx;
@@ -1276,14 +1421,18 @@ CEPHEUS_SAFE_FORWARD(_device)
 - (void)endEncoding;
 @end
 
-#define CEPHEUS_IB_BYTES      65536u
+#define CEPHEUS_IB_BYTES      262144u
 #define CEPHEUS_IB_MAX_DWORDS ((CEPHEUS_IB_BYTES - 64u) / 4u)
 #define CEPHEUS_IB_TS_OFFSET  (CEPHEUS_IB_BYTES - 64u)
+#define CEPHEUS_SCRATCH_BYTES (4u * 1024u * 1024u)
 
 @interface CepheusMetalCommandBuffer : NSObject <MTLCommandBuffer> {
 @public
     CepheusMetalBuffer *_ibBO;
+    CepheusMetalBuffer *_scratchBO;
+    size_t _scratchOff;
     uint32_t _ibDwords;
+    NSUInteger _protectionOptions;
     NSMutableArray<id> *_retained;
     NSMutableArray<void (^)(id)> *_handlers;
     NSMutableArray<void (^)(id)> *_schedHandlers;
@@ -1308,6 +1457,7 @@ CEPHEUS_SAFE_FORWARD(_device)
 - (void)addCompletedHandler:(void (^)(id))block;
 - (uint32_t *)ibWritePtr:(uint32_t *)outRemaining;
 - (void)ibAdvance:(uint32_t)dwords;
+- (void *)allocScratchBytes:(size_t)len align:(size_t)align outVA:(uint64_t *)outVA;
 - (void)keepAlive:(id)obj;
 @end
 
@@ -1420,7 +1570,7 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
     if (buffer) [_cb keepAlive:buffer];
 }
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
-    if (_ended || !_pso || !_pso->_shaderBO) return;
+    if (_ended || !_pso || !_pso->_shaderGpuVA) return;
     /* 32 slots * 64 bytes = 2048 bytes (allocate 16 KiB BO for page/GPU VA alignment) */
     CepheusMetalBuffer *descBO = [[CepheusMetalBuffer alloc] initWithDevice:_cb.device length:16384 options:MTLResourceStorageModeShared];
     if (!descBO || !descBO.contents) return;
@@ -1440,7 +1590,7 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
     }
 
     struct a640_compute_params cp = {};
-    cp.shader_gpu_va = _pso->_shaderBO.gpuAddress;
+    cp.shader_gpu_va = _pso->_shaderGpuVA;
     cp.instrlen_blocks = _pso->_instrlenBlocks;
     cp.full_reg_fp = _pso->_fullRegFP;
     cp.half_reg_fp = _pso->_halfRegFP;
@@ -1481,8 +1631,12 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
     CepheusMetalDepthStencilState *_dsState;
     CepheusMetalBuffer *_vsBufs[32];
     NSUInteger _vsBufOffs[32];
+    uint64_t _vsBufVAs[32];
+    uint64_t _vsBufLens[32];
     CepheusMetalBuffer *_fsBufs[32];
     NSUInteger _fsBufOffs[32];
+    uint64_t _fsBufVAs[32];
+    uint64_t _fsBufLens[32];
     CepheusMetalTexture *_vsTexs[128];
     CepheusMetalTexture *_fsTexs[128];
     CepheusMetalSamplerState *_vsSamps[16];
@@ -1555,42 +1709,70 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     if (_ended || index >= 32u) return;
-    _vsBufs[index] = (CepheusMetalBuffer *)buffer;
+    CepheusMetalBuffer *mb = (CepheusMetalBuffer *)buffer;
+    _vsBufs[index] = mb;
     _vsBufOffs[index] = offset;
-    if (buffer) [_cb keepAlive:buffer];
+    if (mb && mb.gpuAddress != 0) {
+        _vsBufVAs[index] = mb.gpuAddress + offset;
+        _vsBufLens[index] = mb.length > offset ? (mb.length - offset) : 0;
+        [_cb keepAlive:mb];
+    } else {
+        _vsBufVAs[index] = 0;
+        _vsBufLens[index] = 0;
+    }
 }
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
     if (_ended || index >= 32u) return;
     _vsBufOffs[index] = offset;
+    if (_vsBufs[index] && _vsBufs[index].gpuAddress != 0) {
+        _vsBufVAs[index] = _vsBufs[index].gpuAddress + offset;
+        _vsBufLens[index] = _vsBufs[index].length > offset ? (_vsBufs[index].length - offset) : 0;
+    }
 }
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
     if (_ended || index >= 32u || !bytes || length == 0) return;
-    CepheusMetalBuffer *tmp = [[CepheusMetalBuffer alloc] initWithDevice:_cb.device length:length options:MTLResourceStorageModeShared];
-    if (tmp && tmp.contents) {
-        memcpy(tmp.contents, bytes, length);
-        _vsBufs[index] = tmp;
+    uint64_t va = 0;
+    void *dst = [_cb allocScratchBytes:length align:64 outVA:&va];
+    if (dst && va) {
+        memcpy(dst, bytes, length);
+        _vsBufs[index] = nil;
         _vsBufOffs[index] = 0;
-        [_cb keepAlive:tmp];
+        _vsBufVAs[index] = va;
+        _vsBufLens[index] = length;
     }
 }
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     if (_ended || index >= 32u) return;
-    _fsBufs[index] = (CepheusMetalBuffer *)buffer;
+    CepheusMetalBuffer *mb = (CepheusMetalBuffer *)buffer;
+    _fsBufs[index] = mb;
     _fsBufOffs[index] = offset;
-    if (buffer) [_cb keepAlive:buffer];
+    if (mb && mb.gpuAddress != 0) {
+        _fsBufVAs[index] = mb.gpuAddress + offset;
+        _fsBufLens[index] = mb.length > offset ? (mb.length - offset) : 0;
+        [_cb keepAlive:mb];
+    } else {
+        _fsBufVAs[index] = 0;
+        _fsBufLens[index] = 0;
+    }
 }
 - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
     if (_ended || index >= 32u) return;
     _fsBufOffs[index] = offset;
+    if (_fsBufs[index] && _fsBufs[index].gpuAddress != 0) {
+        _fsBufVAs[index] = _fsBufs[index].gpuAddress + offset;
+        _fsBufLens[index] = _fsBufs[index].length > offset ? (_fsBufs[index].length - offset) : 0;
+    }
 }
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
     if (_ended || index >= 32u || !bytes || length == 0) return;
-    CepheusMetalBuffer *tmp = [[CepheusMetalBuffer alloc] initWithDevice:_cb.device length:length options:MTLResourceStorageModeShared];
-    if (tmp && tmp.contents) {
-        memcpy(tmp.contents, bytes, length);
-        _fsBufs[index] = tmp;
+    uint64_t va = 0;
+    void *dst = [_cb allocScratchBytes:length align:64 outVA:&va];
+    if (dst && va) {
+        memcpy(dst, bytes, length);
+        _fsBufs[index] = nil;
         _fsBufOffs[index] = 0;
-        [_cb keepAlive:tmp];
+        _fsBufVAs[index] = va;
+        _fsBufLens[index] = length;
     }
 }
 - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
@@ -1644,20 +1826,20 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
     (void)red; (void)green; (void)blue; (void)alpha;
 }
 
-- (CepheusMetalBuffer *)buildBindlessTableForStage:(BOOL)isFS {
+- (uint64_t)buildBindlessTableForStage:(BOOL)isFS {
     /* Use compacted per-shader desc_slot from air-to-nir reflection.
      * Skip direct hardware ST6_UBO entries (desc_set == NM_AIR_DIRECT_UBO_DESC_SET).
      */
     const uint32_t kSlots = 256u;
-    const NSUInteger tableBytes = kSlots * 64u; /* 16384 B */
-    CepheusMetalBuffer *tbl = [[CepheusMetalBuffer alloc] initWithDevice:_cb.device length:tableBytes options:MTLResourceStorageModeShared];
-    if (!tbl || !tbl.contents) return nil;
-    uint32_t *base = (uint32_t *)tbl.contents;
+    const size_t tableBytes = kSlots * 64u; /* 16384 B */
+    uint64_t tblVA = 0;
+    uint32_t *base = (uint32_t *)[_cb allocScratchBytes:tableBytes align:64 outVA:&tblVA];
+    if (!base || !tblVA) return 0;
     memset(base, 0, tableBytes);
 
     const std::vector<NmAirBinding> &binds = isFS ? _pso->_fsBindings : _pso->_vsBindings;
-    CepheusMetalBuffer *const *bufs = isFS ? _fsBufs : _vsBufs;
-    const NSUInteger *offs = isFS ? _fsBufOffs : _vsBufOffs;
+    const uint64_t *bufVAs = isFS ? _fsBufVAs : _vsBufVAs;
+    const uint64_t *bufLens = isFS ? _fsBufLens : _vsBufLens;
     CepheusMetalTexture *const *texs = isFS ? _fsTexs : _vsTexs;
     CepheusMetalSamplerState *const *samps = isFS ? _fsSamps : _vsSamps;
 
@@ -1665,26 +1847,32 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
         if (bi.desc_set == NM_AIR_DIRECT_UBO_DESC_SET || bi.desc_slot >= kSlots) continue;
         uint32_t *dst = base + (size_t)bi.desc_slot * 16u;
         if (bi.kind == NM_AIR_BIND_BUFFER_DEVICE) {
-            if (bi.metal_index < 32u && bufs[bi.metal_index] && bufs[bi.metal_index].gpuAddress != 0) {
-                uint64_t off = offs[bi.metal_index];
-                uint64_t va = bufs[bi.metal_index].gpuAddress + off;
-                uint64_t sz = bufs[bi.metal_index].length > off ? (bufs[bi.metal_index].length - off) : 16u;
-                a640_pack_ssbo_desc(va, sz, dst);
+            if (bi.metal_index < 32u && bufVAs[bi.metal_index] != 0) {
+                uint64_t sz = bufLens[bi.metal_index] ? bufLens[bi.metal_index] : 16u;
+                a640_pack_ssbo_desc(bufVAs[bi.metal_index], sz, dst);
             }
         } else if (bi.kind == NM_AIR_BIND_BUFFER_CONSTANT || bi.kind == NM_AIR_BIND_ARGUMENT_BUFFER) {
-            if (bi.metal_index < 32u && bufs[bi.metal_index] && bufs[bi.metal_index].gpuAddress != 0) {
-                uint64_t off = offs[bi.metal_index];
-                uint64_t va = bufs[bi.metal_index].gpuAddress + off;
-                uint64_t sz = bufs[bi.metal_index].length > off ? (bufs[bi.metal_index].length - off) : 16u;
-                a640_pack_bindless_ubo_desc(va, sz, dst);
+            if (bi.metal_index < 32u && bufVAs[bi.metal_index] != 0) {
+                uint64_t sz = bufLens[bi.metal_index] ? bufLens[bi.metal_index] : 16u;
+                a640_pack_bindless_ubo_desc(bufVAs[bi.metal_index], sz, dst);
             }
         } else if (bi.kind == NM_AIR_BIND_TEXTURE) {
             if (bi.metal_index < 128u && texs[bi.metal_index] && texs[bi.metal_index].gpuAddress != 0) {
                 [texs[bi.metal_index] packTex2DDesc:dst];
+            } else {
+                a640_pack_null_tex_desc(dst);
+            }
+        } else if (bi.kind == NM_AIR_BIND_FRAMEBUFFER_FETCH) {
+            if (isFS && _rt0 && _rt0.gpuAddress != 0) {
+                [_rt0 packTex2DDesc:dst];
+            } else {
+                a640_pack_null_tex_desc(dst);
             }
         } else if (bi.kind == NM_AIR_BIND_SAMPLER) {
             if (bi.metal_index < 16u && samps[bi.metal_index]) {
                 [samps[bi.metal_index] packDesc:dst];
+            } else {
+                a640_pack_sampler_desc(0u, 0u, 0u, 1u, 1u, 1u, 0u, dst);
             }
         }
     }
@@ -1696,8 +1884,7 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
         }
     }
 
-    [_cb keepAlive:tbl];
-    return tbl;
+    return tblVA;
 }
 
 - (void)emitDrawCommon:(MTLPrimitiveType)primitiveType
@@ -1709,25 +1896,33 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
             indexBuffer:(CepheusMetalBuffer *)indexBuffer
       indexBufferOffset:(NSUInteger)indexBufferOffset
              indexCount:(NSUInteger)indexCount {
-    if (_ended || !_pso || !_rt0) return;
+    auto logSkip = [&](const char *reason) {
+        if (!_cb.device->_liveMode) return;
+        static int s_skipLogged = 0;
+        if (__sync_fetch_and_add(&s_skipLogged, 1) < 12) {
+            [_cb.device klogf:"draw SKIP(%s) rt=%lux%lu fmt=%lu bpr=%u vs=%s fs=%s",
+             reason,
+             _rt0 ? (unsigned long)_rt0.width : 0ul,
+             _rt0 ? (unsigned long)_rt0.height : 0ul,
+             _rt0 ? (unsigned long)_rt0.pixelFormat : 0ul,
+             _rt0 ? _rt0.bytesPerRow : 0u,
+             _pso ? (_pso->_vsName.UTF8String ?: "?") : "nil",
+             _pso ? (_pso->_fsName.UTF8String ?: "?") : "nil"];
+        }
+    };
+    if (_ended || !_pso) return;
+    if (!_rt0) { logSkip("no_rt0"); return; }
     uint32_t prim = cepheusMapPrimType(primitiveType);
-    if (prim == 0) return;
+    if (prim == 0) { logSkip("bad_prim"); return; }
     if (indexed) {
-        if (!indexBuffer || indexBuffer.gpuAddress == 0 || indexCount == 0) return;
+        if (!indexBuffer || indexBuffer.gpuAddress == 0 || indexCount == 0) { logSkip("bad_idx"); return; }
     } else if (vertexCount == 0) {
+        logSkip("zero_vtx");
         return;
     }
     if (_rt0.gpuAddress == 0 || _rt0.width == 0 || _rt0.height == 0 ||
         (_rt0.bytesPerRow & 63u) != 0 || cepheusBytesPerPixel(_rt0.pixelFormat) != 4u) {
-        if (_cb.device->_liveMode) {
-            static int s_skipLogged = 0;
-            if (__sync_fetch_and_add(&s_skipLogged, 1) < 5) {
-                [_cb.device klogf:"draw SKIP rt=%lux%lu fmt=%lu bpr=%u vs=%s fs=%s",
-                 (unsigned long)_rt0.width, (unsigned long)_rt0.height,
-                 (unsigned long)_rt0.pixelFormat, _rt0.bytesPerRow,
-                 _pso->_vsName.UTF8String ?: "?", _pso->_fsName.UTF8String ?: "?"];
-            }
-        }
+        logSkip("bad_rt0");
         return;
     }
 
@@ -1767,60 +1962,84 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
     dp.alpha_blend_op = _pso->_alphaOp;
 
     if (_pso->_vsUsesBindless) {
-        CepheusMetalBuffer *vsTbl = [self buildBindlessTableForStage:NO];
-        if (vsTbl) dp.vs_desc_table_gpu_va = vsTbl.gpuAddress;
+        dp.vs_desc_table_gpu_va = [self buildBindlessTableForStage:NO];
     }
     if (_pso->_fsUsesBindless) {
-        CepheusMetalBuffer *fsTbl = [self buildBindlessTableForStage:YES];
-        if (fsTbl) dp.fs_desc_table_gpu_va = fsTbl.gpuAddress;
+        dp.fs_desc_table_gpu_va = [self buildBindlessTableForStage:YES];
+    }
+
+    /* Bindful FS texture/sampler table for [[color(0)]] framebuffer fetch (t#0/s#0) */
+    if (_pso->_fsFbFetchMask != 0u) {
+        uint64_t bfTexVA = 0, bfSampVA = 0;
+        uint32_t *bfTex = (uint32_t *)[_cb allocScratchBytes:64u align:64u outVA:&bfTexVA];
+        uint32_t *bfSamp = (uint32_t *)[_cb allocScratchBytes:64u align:64u outVA:&bfSampVA];
+        if (bfTex && bfSamp && bfTexVA && bfSampVA) {
+            if (_rt0 && _rt0.gpuAddress != 0) {
+                [_rt0 packTex2DDesc:bfTex];
+            } else {
+                a640_pack_null_tex_desc(bfTex);
+            }
+            a640_pack_sampler_desc(0u, 0u, 0u, 1u, 1u, 1u, 1u, bfSamp);
+            dp.fs_bindful_tex_va = bfTexVA;
+            dp.fs_bindful_tex_cnt = 1u;
+            dp.fs_bindful_samp_va = bfSampVA;
+            dp.fs_bindful_samp_cnt = 1u;
+            if (_cb.device->_liveMode) {
+                static int s_fbLogged = 0;
+                if (__sync_fetch_and_add(&s_fbLogged, 1) < 8) {
+                    [_cb.device klogf:"LIVE fbfetch vs=%s fs=%s mask=0x%x xy=%u zw=%u cm=0x%x rt=%lux%lu fmt=%lu",
+                     _pso->_vsName.UTF8String ?: "?", _pso->_fsName.UTF8String ?: "?",
+                     _pso->_fsFbFetchMask, _pso->_fsCoordXYReg, _pso->_fsCoordZWReg, _pso->_fsFragCoordMask,
+                     (unsigned long)_rt0.width, (unsigned long)_rt0.height, (unsigned long)_rt0.pixelFormat];
+                }
+            }
+        }
     }
 
     /* Populate direct hardware ST6_UBO bindings (desc_set == NM_AIR_DIRECT_UBO_DESC_SET) */
     for (const NmAirBinding &bi : _pso->_vsBindings) {
         if (bi.desc_set != NM_AIR_DIRECT_UBO_DESC_SET || dp.vs_ubo_count >= A640_MAX_DIRECT_UBOS) continue;
-        if (bi.metal_index < 32u && _vsBufs[bi.metal_index] && _vsBufs[bi.metal_index].gpuAddress != 0) {
-            uint64_t off = _vsBufOffs[bi.metal_index];
-            uint64_t va = _vsBufs[bi.metal_index].gpuAddress + off;
-            uint64_t sz = _vsBufs[bi.metal_index].length > off ? (_vsBufs[bi.metal_index].length - off) : 16u;
+        if (bi.metal_index < 32u && _vsBufVAs[bi.metal_index] != 0) {
+            uint64_t sz = _vsBufLens[bi.metal_index] ? _vsBufLens[bi.metal_index] : 16u;
             struct a640_ubo_binding &ub = dp.vs_ubos[dp.vs_ubo_count++];
             ub.slot = bi.desc_slot;
-            ub.gpu_va = va;
+            ub.gpu_va = _vsBufVAs[bi.metal_index];
             ub.size_bytes = (uint32_t)sz;
         } else if (_cb.device->_liveMode) {
+            logSkip("unbound_vs_ubo");
             return; /* avoid ldc.k from unbound UBO slot */
         }
     }
     if (_pso->_vsConstsUboIdx >= 0 && _pso->_vsConstsUboSize > 0 &&
         (_pso->_vsConstsUboOff & 15u) == 0 &&
-        (uint64_t)_pso->_vsConstsUboOff + _pso->_vsConstsUboSize <= _pso->_vsBO.length &&
+        (uint64_t)_pso->_vsConstsUboOff + _pso->_vsConstsUboSize <= _pso->_vsLen &&
         dp.vs_ubo_count < A640_MAX_DIRECT_UBOS) {
         struct a640_ubo_binding &ub = dp.vs_ubos[dp.vs_ubo_count++];
         ub.slot = (uint32_t)_pso->_vsConstsUboIdx;
-        ub.gpu_va = _pso->_vsBO.gpuAddress + _pso->_vsConstsUboOff;
+        ub.gpu_va = _pso->_vsGpuVA + _pso->_vsConstsUboOff;
         ub.size_bytes = _pso->_vsConstsUboSize;
     }
 
     for (const NmAirBinding &bi : _pso->_fsBindings) {
         if (bi.desc_set != NM_AIR_DIRECT_UBO_DESC_SET || dp.fs_ubo_count >= A640_MAX_DIRECT_UBOS) continue;
-        if (bi.metal_index < 32u && _fsBufs[bi.metal_index] && _fsBufs[bi.metal_index].gpuAddress != 0) {
-            uint64_t off = _fsBufOffs[bi.metal_index];
-            uint64_t va = _fsBufs[bi.metal_index].gpuAddress + off;
-            uint64_t sz = _fsBufs[bi.metal_index].length > off ? (_fsBufs[bi.metal_index].length - off) : 16u;
+        if (bi.metal_index < 32u && _fsBufVAs[bi.metal_index] != 0) {
+            uint64_t sz = _fsBufLens[bi.metal_index] ? _fsBufLens[bi.metal_index] : 16u;
             struct a640_ubo_binding &ub = dp.fs_ubos[dp.fs_ubo_count++];
             ub.slot = bi.desc_slot;
-            ub.gpu_va = va;
+            ub.gpu_va = _fsBufVAs[bi.metal_index];
             ub.size_bytes = (uint32_t)sz;
         } else if (_cb.device->_liveMode) {
+            logSkip("unbound_fs_ubo");
             return; /* avoid ldc.k from unbound UBO slot */
         }
     }
     if (_pso->_fsConstsUboIdx >= 0 && _pso->_fsConstsUboSize > 0 &&
         (_pso->_fsConstsUboOff & 15u) == 0 &&
-        (uint64_t)_pso->_fsConstsUboOff + _pso->_fsConstsUboSize <= _pso->_fsBO.length &&
+        (uint64_t)_pso->_fsConstsUboOff + _pso->_fsConstsUboSize <= _pso->_fsLen &&
         dp.fs_ubo_count < A640_MAX_DIRECT_UBOS) {
         struct a640_ubo_binding &ub = dp.fs_ubos[dp.fs_ubo_count++];
         ub.slot = (uint32_t)_pso->_fsConstsUboIdx;
-        ub.gpu_va = _pso->_fsBO.gpuAddress + _pso->_fsConstsUboOff;
+        ub.gpu_va = _pso->_fsGpuVA + _pso->_fsConstsUboOff;
         ub.size_bytes = _pso->_fsConstsUboSize;
     }
 
@@ -1854,8 +2073,8 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
             uint32_t fmt = 0, sw = 0, fl = 1;
             if (!cepheusMapVertexFormat(ad.format, &fmt, &sw, &fl)) continue;
             NSUInteger bi = ad.bufferIndex;
-            if (bi >= 32u || !_vsBufs[bi] || _vsBufs[bi].gpuAddress == 0) {
-                if (_cb.device->_liveMode) return; /* avoid DMA from VA 0 */
+            if (bi >= 32u || _vsBufVAs[bi] == 0) {
+                if (_cb.device->_liveMode) { logSkip("unbound_vtx"); return; } /* avoid DMA from VA 0 */
                 continue;
             }
             if (bufMap[bi] < 0) {
@@ -1863,9 +2082,8 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
                 MTLVertexBufferLayoutDescriptor *ld = _pso->_vertexDescriptor.layouts[bi];
                 uint32_t idx = dp.vtx_buf_count++;
                 bufMap[bi] = (int)idx;
-                uint64_t off = _vsBufOffs[bi];
-                dp.vtx_bufs[idx].gpu_va = _vsBufs[bi].gpuAddress + off;
-                dp.vtx_bufs[idx].size = (uint32_t)(_vsBufs[bi].length > off ? (_vsBufs[bi].length - off) : 0);
+                dp.vtx_bufs[idx].gpu_va = _vsBufVAs[bi];
+                dp.vtx_bufs[idx].size = (uint32_t)_vsBufLens[bi];
                 dp.vtx_bufs[idx].stride = ld ? (uint32_t)ld.stride : 0u;
             }
             MTLVertexBufferLayoutDescriptor *ld = _pso->_vertexDescriptor.layouts[bi];
@@ -1883,10 +2101,11 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
         }
     } else if (!_pso->_vsAttrs.empty() && _cb.device->_liveMode) {
         /* VS expects vertex attributes but no vertexDescriptor attached; skip safely. */
+        logSkip("no_vtx_desc");
         return;
     }
 
-    dp.vs_gpu_va = _pso->_vsBO.gpuAddress;
+    dp.vs_gpu_va = _pso->_vsGpuVA;
     dp.vs_instrlen = _pso->_vsInstrlen;
     dp.vs_full_fp = _pso->_vsFullFP;
     dp.vs_half_fp = _pso->_vsHalfFP;
@@ -1899,7 +2118,7 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
     dp.vs_imm_word_count = _pso->_vsImmWordCount;
     dp.vs_imm_const_off_vec4 = _pso->_vsImmConstOff;
 
-    dp.fs_gpu_va = _pso->_fsBO.gpuAddress;
+    dp.fs_gpu_va = _pso->_fsGpuVA;
     dp.fs_instrlen = _pso->_fsInstrlen;
     dp.fs_full_fp = _pso->_fsFullFP;
     dp.fs_half_fp = _pso->_fsHalfFP;
@@ -1908,6 +2127,9 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
     dp.fs_merged_regs = _pso->_fsMerged;
     dp.fs_double_threadsize = _pso->_fsDoubleThreadsize;
     dp.fs_ij_persp_pix_regid = _pso->_fsIjPerspPixReg;
+    dp.fs_coord_xy_regid = _pso->_fsCoordXYReg;
+    dp.fs_coord_zw_regid = _pso->_fsCoordZWReg;
+    dp.fs_fragcoord_compmask = _pso->_fsFragCoordMask;
     dp.fs_mrt0_regid = _pso->_fsMrt0Reg;
     dp.fs_mrt0_half = _pso->_fsMrt0Half;
     dp.fs_imm_words = _pso->_fsImmWords ? (const uint32_t *)_pso->_fsImmWords.bytes : NULL;
@@ -1953,6 +2175,7 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
     uint32_t rem = 0;
     uint32_t *p = [_cb ibWritePtr:&rem];
     uint32_t dw = a640_emit_3d_draw_simple(p, rem, &dp);
+    if (dw == 0) { logSkip("emit_0"); }
     [_cb ibAdvance:dw];
 
     if (_cb.device->_liveMode && dw > 0) {
@@ -2025,19 +2248,68 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
 - (void)keepAlive:(id)obj {
     if (obj) [_retained addObject:obj];
 }
+- (void *)allocScratchBytes:(size_t)len align:(size_t)align outVA:(uint64_t *)outVA {
+    if (!len) return NULL;
+    if (align < 16) align = 16;
+    size_t alignedOff = (_scratchOff + align - 1u) & ~(align - 1u);
+    if (!_scratchBO || alignedOff + len > CEPHEUS_SCRATCH_BYTES) {
+        size_t allocSz = len > CEPHEUS_SCRATCH_BYTES ? ((len + 4095u) & ~4095u) : CEPHEUS_SCRATCH_BYTES;
+        CepheusMetalBuffer *b = [[CepheusMetalBuffer alloc] initWithDevice:_device length:allocSz options:MTLResourceStorageModeShared];
+        if (!b || !b.contents) return NULL;
+        [_retained addObject:b];
+        _scratchBO = b;
+        _scratchOff = 0;
+        alignedOff = 0;
+    }
+    _scratchOff = alignedOff + len;
+    if (outVA) *outVA = _scratchBO.gpuAddress + alignedOff;
+    return (uint8_t *)_scratchBO.contents + alignedOff;
+}
 - (CepheusMetalBlitCommandEncoder *)blitCommandEncoder {
+    if (_device->_liveMode) {
+        static int s_blitCnt = 0;
+        int n = __sync_add_and_fetch(&s_blitCnt, 1);
+        if (n <= 10) [_device klogf:"LIVE blitEnc #%d", n];
+    }
     return [[CepheusMetalBlitCommandEncoder alloc] initWithCommandBuffer:self];
 }
 - (CepheusMetalComputeCommandEncoder *)computeCommandEncoder {
+    if (_device->_liveMode) {
+        static int s_csCnt = 0;
+        int n = __sync_add_and_fetch(&s_csCnt, 1);
+        if (n <= 10) [_device klogf:"LIVE computeEnc #%d", n];
+    }
     return [[CepheusMetalComputeCommandEncoder alloc] initWithCommandBuffer:self];
 }
 - (CepheusMetalRenderCommandEncoder *)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor {
+    if (_device->_liveMode) {
+        static int s_renCnt = 0;
+        int n = __sync_add_and_fetch(&s_renCnt, 1);
+        MTLRenderPassColorAttachmentDescriptor *att0 = renderPassDescriptor ? renderPassDescriptor.colorAttachments[0] : nil;
+        CepheusMetalTexture *rt0 = (CepheusMetalTexture *)att0.texture;
+        if (n <= 16 || (rt0 && rt0.width >= 200 && n <= 40)) {
+            [_device klogf:"LIVE renderEnc #%d rt=%lux%lu fmt=%lu bpr=%u iosurf=%u load=%lu",
+             n,
+             rt0 ? (unsigned long)rt0.width : 0ul,
+             rt0 ? (unsigned long)rt0.height : 0ul,
+             rt0 ? (unsigned long)rt0.pixelFormat : 0ul,
+             rt0 ? rt0.bytesPerRow : 0u,
+             (rt0 && rt0.iosurface) ? IOSurfaceGetID(rt0.iosurface) : 0u,
+             att0 ? (unsigned long)att0.loadAction : 0ul];
+        }
+    }
     return [[CepheusMetalRenderCommandEncoder alloc] initWithCommandBuffer:self descriptor:renderPassDescriptor];
 }
 - (void)enqueue {
     if (_status == MTLCommandBufferStatusNotEnqueued) {
         _status = MTLCommandBufferStatusEnqueued;
     }
+}
+- (void)setProtectionOptions:(NSUInteger)options {
+    _protectionOptions = options;
+}
+- (NSUInteger)protectionOptions {
+    return _protectionOptions;
 }
 - (void)commit {
     if (_status >= MTLCommandBufferStatusCommitted) return;
@@ -2056,17 +2328,35 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
             [_device klogf:"LIVE commit fence=%u dw=%u st=%u ok=%d",
              _lastFence, _ibDwords, _lastStatus, ok ? 1 : 0];
         }
+    } else if (_device->_liveMode) {
+        static int s_emptyCommits = 0;
+        int n = __sync_add_and_fetch(&s_emptyCommits, 1);
+        if (n <= 8) [_device klogf:"LIVE commit_empty #%d", n];
     }
     _gpuEndTime = (CFTimeInterval)nowMicros() * 1e-6;
     _status = ok ? MTLCommandBufferStatusCompleted : MTLCommandBufferStatusError;
+    _scratchBO = nil;
+    _scratchOff = 0;
     [_retained removeAllObjects];
     for (void (^block)(id) in _handlers) {
         block(self);
     }
     [_handlers removeAllObjects];
 }
-- (void)commitAndWaitUntilSubmitted {
+- (BOOL)commitAndWaitUntilSubmitted {
     [self commit];
+    return _status == MTLCommandBufferStatusCompleted;
+}
+- (void)commitAndHold {
+    [self commit];
+}
+- (void)commitWithDeadline:(uint64_t)deadline {
+    (void)deadline;
+    [self commit];
+}
+- (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)deadline {
+    (void)deadline;
+    return [self commitAndWaitUntilSubmitted];
 }
 - (CFTimeInterval)GPUStartTime {
     return _gpuStartTime;
@@ -2125,6 +2415,10 @@ CEPHEUS_SAFE_FORWARD(_device)
 }
 - (CepheusMetalCommandBuffer *)commandBufferWithUnretainedReferences {
     return [[CepheusMetalCommandBuffer alloc] initWithQueue:self];
+}
+- (CepheusMetalCommandBuffer *)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)descriptor {
+    (void)descriptor;
+    return [self commandBuffer];
 }
 CEPHEUS_SAFE_FORWARD(_device)
 @end
@@ -2799,6 +3093,7 @@ static void cepheusCrashHandler(int sig, siginfo_t *info, void *uctx) {
     kr = _ik.callStruct(_conn, kCepheusGpuGetInfo, NULL, 0, &_info, &infoLen);
     _ready = (kr == KERN_SUCCESS && _info.gpu_ready != 0);
     _registryID = 0x6040001000000000ULL | _info.asid;
+    _shaderSlabLock = [[NSLock alloc] init];
 
     NmAirStatus cst = nm_air_compiler_create(NM_AIR_CHIP_ADRENO_640, &_airCompiler);
     [self klogf:"air_compiler create status=%d has_mesa=%d",
@@ -2824,6 +3119,33 @@ static void cepheusCrashHandler(int sig, siginfo_t *info, void *uctx) {
     }
     [self closeConnection];
     return nil;
+}
+
+- (BOOL)allocShaderBytes:(size_t)len outCPU:(void **)outCPU outVA:(uint64_t *)outVA outBO:(CepheusMetalBuffer *__autoreleasing *)outBO {
+    if (!len) return NO;
+    const size_t align = 128u;
+    const size_t padLen = (len + align - 1u) & ~(align - 1u);
+    const NSUInteger kSlabBytes = 8u * 1024u * 1024u;
+    if (padLen > kSlabBytes) return NO;
+    [_shaderSlabLock lock];
+    if (!_shaderSlabBO || _shaderSlabOff + padLen > kSlabBytes) {
+        CepheusMetalBuffer *b = [[CepheusMetalBuffer alloc] initWithDevice:self length:kSlabBytes options:MTLResourceStorageModeShared];
+        if (!b || !b.contents) {
+            [_shaderSlabLock unlock];
+            return NO;
+        }
+        memset(b.contents, 0, kSlabBytes);
+        _shaderSlabBO = b;
+        _shaderSlabOff = 0;
+    }
+    NSUInteger off = _shaderSlabOff;
+    _shaderSlabOff += padLen;
+    CepheusMetalBuffer *holder = _shaderSlabBO;
+    [_shaderSlabLock unlock];
+    if (outCPU) *outCPU = (uint8_t *)holder.contents + off;
+    if (outVA) *outVA = holder.gpuAddress + off;
+    if (outBO) *outBO = holder;
+    return YES;
 }
 
 - (void)closeConnection {
@@ -3008,6 +3330,20 @@ static void cepheusCrashHandler(int sig, siginfo_t *info, void *uctx) {
 - (BOOL)supports32BitFloatFiltering { return YES; }
 - (BOOL)supports32BitMSAA { return YES; }
 - (BOOL)supportsQueryTextureLOD { return YES; }
+- (BOOL)supportsProgrammableBlending { return YES; }
+- (BOOL)isFramebufferReadSupported { return YES; }
+- (BOOL)supportsRenderToLinearTextures { return YES; }
+- (BOOL)supportsPlacementHeaps { return YES; }
+- (BOOL)isPlacementHeapSupported { return YES; }
+- (BOOL)supportsResourceHeaps { return YES; }
+- (BOOL)supportsSharedStorageHeapResources { return YES; }
+- (BOOL)supportsSharedStorageTextures { return YES; }
+- (BOOL)supportsLinearTextureFromSharedBuffer { return YES; }
+- (BOOL)supportsLinearTexture2DArray { return YES; }
+- (BOOL)supportsMemorylessRenderTargets { return NO; }
+- (BOOL)supportsTileShaders { return NO; }
+- (BOOL)supportsImageBlocks { return NO; }
+- (BOOL)supportsMeshShaders { return NO; }
 - (BOOL)supportsBCTextureCompression { return NO; }
 - (BOOL)supportsDynamicLibraries { return NO; }
 - (BOOL)supportsBinaryLibraries { return NO; }
@@ -3018,20 +3354,45 @@ static void cepheusCrashHandler(int sig, siginfo_t *info, void *uctx) {
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1; }
 - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount { return sampleCount == 1; }
 - (BOOL)supportsSampleCount:(NSUInteger)sampleCount { return sampleCount == 1; }
-- (BOOL)supportsPrimitiveType:(MTLPrimitiveType)primitiveType { return primitiveType == MTLPrimitiveTypeTriangle; }
+- (BOOL)supportsPrimitiveType:(MTLPrimitiveType)primitiveType { return primitiveType <= MTLPrimitiveTypeTriangleStrip; }
 - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint { (void)samplingPoint; return NO; }
 - (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)layerCount { (void)layerCount; return NO; }
+static BOOL cepheusSupportsFeatureSet(NSUInteger featureSet) {
+    /* iOS GPUFamily 1..3 (enum 0..10 and 12..14; excludes 11/15/16 tile-shader families).
+     * Matches NativeAdrenoMetalV2.mm:39662. */
+    return (featureSet <= 10 || (featureSet >= 12 && featureSet <= 14));
+}
 - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
-    /* Apple1/2 only (matches supportsFamily) so backboardd selects BGRA8 (0x42475241) for SweetFramebuffer. */
-    switch (featureSet) {
-        case 0: case 1: case 2: case 3: case 5: case 6: case 8: case 9: case 12: case 13:
+    return cepheusSupportsFeatureSet(featureSet);
+}
+- (BOOL)deviceSupportsFeatureSet:(NSUInteger)featureSet {
+    return cepheusSupportsFeatureSet(featureSet);
+}
+- (BOOL)deviceOrFeatureProfileSupportsFeatureSet:(NSUInteger)featureSet {
+    return cepheusSupportsFeatureSet(featureSet);
+}
+- (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
+    switch (gpuFamily) {
+        case MTLGPUFamilyCommon1:
+        case MTLGPUFamilyCommon2:
+        case MTLGPUFamilyCommon3:
+        case MTLGPUFamilyApple1:
+        case MTLGPUFamilyApple2:
             return YES;
+        case MTLGPUFamilyApple3: {
+            void *bt[2] = { NULL, NULL };
+            if (backtrace(bt, 2) >= 2 && bt[1]) {
+                Dl_info caller = {};
+                if (dladdr(bt[1], &caller) && caller.dli_fname &&
+                    strstr(caller.dli_fname, "/RenderBox.framework/")) {
+                    return NO;
+                }
+            }
+            return YES;
+        }
         default:
             return NO;
     }
-}
-- (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
-    return gpuFamily == MTLGPUFamilyCommon1 || gpuFamily == MTLGPUFamilyApple1 || gpuFamily == MTLGPUFamilyApple2;
 }
 - (id)newCommandQueue {
     id q = [[CepheusMetalCommandQueue alloc] initWithDevice:self];
@@ -3085,6 +3446,26 @@ static void cepheusCrashHandler(int sig, siginfo_t *info, void *uctx) {
     }
     return buf;
 }
+- (id)newBufferWithBytesNoCopy:(void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *, NSUInteger))deallocator {
+    CepheusMetalBuffer *buf = [[CepheusMetalBuffer alloc] initWithDevice:self length:length options:options];
+    if (!buf) {
+        if (deallocator && pointer) deallocator(pointer, length);
+        return nil;
+    }
+    if (pointer && length > 0 && buf.contents) {
+        memcpy(buf.contents, pointer, length);
+    }
+    if (deallocator) {
+        buf->_noCopyPtr = pointer;
+        buf->_noCopyLen = length;
+        buf->_noCopyDealloc = [deallocator copy];
+    }
+    return buf;
+}
+- (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor isHeapOrBufferBacked:(BOOL)isHeapOrBufferBacked {
+    (void)descriptor; (void)isHeapOrBufferBacked;
+    return nil;
+}
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
     if (_liveMode && descriptor) {
         [self klogf:"newTexture %lux%lu fmt=%lu usage=0x%lx",
@@ -3092,6 +3473,14 @@ static void cepheusCrashHandler(int sig, siginfo_t *info, void *uctx) {
          (unsigned long)descriptor.pixelFormat, (unsigned long)descriptor.usage];
     }
     return [[CepheusMetalTexture alloc] initWithDevice:self descriptor:descriptor];
+}
+- (id)newSharedTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
+    if (_liveMode && descriptor) {
+        [self klogf:"newSharedTexture %lux%lu fmt=%lu usage=0x%lx",
+         (unsigned long)descriptor.width, (unsigned long)descriptor.height,
+         (unsigned long)descriptor.pixelFormat, (unsigned long)descriptor.usage];
+    }
+    return [self newTextureWithDescriptor:descriptor];
 }
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane {
     if (_liveMode && descriptor) {
@@ -3101,6 +3490,15 @@ static void cepheusCrashHandler(int sig, siginfo_t *info, void *uctx) {
          (unsigned long)plane];
     }
     return [[CepheusMetalTexture alloc] initWithDevice:self descriptor:descriptor iosurface:iosurface plane:plane];
+}
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane slice:(NSUInteger)slice {
+    if (_liveMode && descriptor) {
+        [self klogf:"newTextureIOSurfSlice %lux%lu fmt=%lu id=%u plane=%lu slice=%lu",
+         (unsigned long)descriptor.width, (unsigned long)descriptor.height,
+         (unsigned long)descriptor.pixelFormat, iosurface ? IOSurfaceGetID(iosurface) : 0u,
+         (unsigned long)plane, (unsigned long)slice];
+    }
+    return [self newTextureWithDescriptor:descriptor iosurface:iosurface plane:plane];
 }
 - (id)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor {
     return [[CepheusMetalSamplerState alloc] initWithDevice:self descriptor:descriptor];

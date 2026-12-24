@@ -359,6 +359,16 @@ static inline void a640_pack_ssbo_desc(uint64_t gpu_va, uint64_t size_bytes, uin
 }
 
 /*
+ * Pack a 64-byte (16-dword) Adreno 6xx null texture descriptor (SWIZ_ZERO x4,
+ * FMT6_8_8_8_8_UNORM, A6XX_TEX_BUFFER, WIDTH=0, HEIGHT=0, BASE=0) matching Mesa Turnip.
+ */
+static inline void a640_pack_null_tex_desc(uint32_t out[16]) {
+    for (int k = 0; k < 16; ++k) out[k] = 0u;
+    out[0] = (4u << 4) | (4u << 7) | (4u << 10) | (4u << 13) | (0x30u << 22);
+    out[2] = (4u << 29); /* A6XX_TEX_BUFFER */
+}
+
+/*
  * Pack a 64-byte (16-dword) Adreno 6xx bindless 2D texture descriptor matching
  * Mesa freedreno fdl6_view_init (TILE6_LINEAR, A6XX_TEX_2D = 1).
  * For BGRA8Unorm: a6xx_fmt = 0x30 (FMT6_8_8_8_8_UNORM), color_swap = 1 (WXYZ).
@@ -673,6 +683,17 @@ struct a640_draw_params {
     uint64_t vs_desc_table_gpu_va; /* SP_GFX_BINDLESS_BASE[0] (desc_set=0) */
     uint64_t fs_desc_table_gpu_va; /* SP_GFX_BINDLESS_BASE[1] (desc_set=1) */
 
+    /* Bindful FS texture/sampler tables (e.g. [[color(0)]] framebuffer fetch t#0/s#0) */
+    uint64_t fs_bindful_tex_va;
+    uint32_t fs_bindful_tex_cnt;
+    uint64_t fs_bindful_samp_va;
+    uint32_t fs_bindful_samp_cnt;
+
+    /* FS fragcoord sysval registers (0xFC = unused) */
+    uint32_t fs_coord_xy_regid;
+    uint32_t fs_coord_zw_regid;
+    uint32_t fs_fragcoord_compmask;
+
     /* Direct hardware ST6_UBO bindings (desc_set == 0xFF, incl. embedded consts_ubo) */
     uint32_t vs_ubo_count;
     struct a640_ubo_binding vs_ubos[A640_MAX_DIRECT_UBOS];
@@ -763,7 +784,7 @@ struct a640_draw_params {
 static inline uint32_t a640_emit_3d_draw_simple(
     uint32_t *out, uint32_t cap, const struct a640_draw_params *p)
 {
-    uint32_t need = 360u + p->vs_imm_word_count + p->fs_imm_word_count +
+    uint32_t need = 400u + p->vs_imm_word_count + p->fs_imm_word_count +
                     (p->vtx_buf_count * 6u) + (p->vtx_attr_count * 5u) +
                     ((p->vs_ubo_count + p->fs_ubo_count) * 6u) + 16u;
     if (!out || !p || cap < need || p->width == 0 || p->height == 0) return 0u;
@@ -1024,8 +1045,15 @@ static inline uint32_t a640_emit_3d_draw_simple(
     out[i++] = 0u; out[i++] = 0u; out[i++] = 0u; out[i++] = 0u;
     out[i++] = a640_pm4_type4(0xa9a9u, 1u);     /* SP_PS_PVT_MEM_STACK_OFFSET */
     out[i++] = 0u;
+    uint32_t ps_cfg = p->fs_desc_table_gpu_va ? 0x10fu : (1u << 8);
+    if (p->fs_bindful_tex_cnt > 0u) {
+        ps_cfg |= ((p->fs_bindful_tex_cnt & 0xffu) << 9);
+    }
+    if (p->fs_bindful_samp_cnt > 0u) {
+        ps_cfg |= ((p->fs_bindful_samp_cnt & 0x1fu) << 17);
+    }
     out[i++] = a640_pm4_type4(0xab04u, 2u);     /* SP_PS_CONFIG, INSTR_SIZE */
-    out[i++] = p->fs_desc_table_gpu_va ? 0x10fu : (1u << 8);
+    out[i++] = ps_cfg;
     out[i++] = fs_instrlen;
     out[i++] = a640_pm4_type4(0xbb10u, 1u);     /* SP_PS_CONST_CONFIG */
     out[i++] = (((p->fs_constlen_vec4s + 3u) >> 2) & 0xffu) | (1u << 8);
@@ -1065,16 +1093,45 @@ static inline uint32_t a640_emit_3d_draw_simple(
     out[i++] = a640_pm4_type4(0xb983u, 4u);     /* SP_REG_PROG_ID_0..3 */
     out[i++] = 0xfcfcfcfcu;
     out[i++] = (p->fs_ij_persp_pix_regid & 0xffu) | 0xfcfcfc00u;
-    out[i++] = 0xfcfcfcfcu;
+    const uint32_t xy_coord = p->fs_fragcoord_compmask ? (p->fs_coord_xy_regid & 0xffu) : 0xfcu;
+    const uint32_t zw_coord = p->fs_fragcoord_compmask ? (p->fs_coord_zw_regid & 0xffu) : 0xfcu;
+    out[i++] = 0xfcfcu | (xy_coord << 16) | (zw_coord << 24);
     out[i++] = 0xfcfcfcfcu;
 
     const uint32_t has_ij = (p->fs_ij_persp_pix_regid != 0xfcu || npf > 0u) ? 1u : 0u;
+    const uint32_t coord_mask = (p->fs_fragcoord_compmask & 0xfu) << 6;
     out[i++] = a640_pm4_type4(0x8005u, 1u);     /* GRAS_CL_INTERP_CNTL */
-    out[i++] = has_ij;
+    out[i++] = has_ij | coord_mask;
     out[i++] = a640_pm4_type4(0x8809u, 3u);     /* RB_INTERP_CNTL, RB_PS_INPUT_CNTL, RB_PS_OUTPUT_CNTL */
-    out[i++] = has_ij | (p->num_nonpos_var ? (1u << 10) : 0u);
+    out[i++] = has_ij | coord_mask | (p->num_nonpos_var ? (1u << 10) : 0u);
     out[i++] = 0u;
     out[i++] = 0u;
+
+    /* Bindful FS texture/sampler tables (e.g. [[color(0)]] framebuffer fetch) */
+    if (p->fs_bindful_tex_cnt > 0u || p->fs_bindful_samp_cnt > 0u) {
+        const uint64_t b_samp = p->fs_bindful_samp_va & ~0xfull;
+        const uint64_t b_tex = p->fs_bindful_tex_va & ~0x3full;
+        out[i++] = a640_pm4_type4(0xa9e0u, 2u); /* SP_PS_SAMPLER_BASE */
+        out[i++] = (uint32_t)(b_samp & 0xffffffffull);
+        out[i++] = (uint32_t)(b_samp >> 32);
+        out[i++] = a640_pm4_type4(0xa9e4u, 2u); /* SP_PS_TEXMEMOBJ_BASE */
+        out[i++] = (uint32_t)(b_tex & 0xffffffffull);
+        out[i++] = (uint32_t)(b_tex >> 32);
+        out[i++] = a640_pm4_type4(0xa9a7u, 1u); /* SP_PS_TSIZE */
+        out[i++] = p->fs_bindful_tex_cnt & 0xffu;
+        if (b_samp && p->fs_bindful_samp_cnt > 0u) {
+            out[i++] = a640_pm4_type7(0x34u, 3u); /* CP_LOAD_STATE6_FRAG: ST6_SHADER=0, SS6_INDIRECT=2, SB6_FS_TEX=4 */
+            out[i++] = (0u << 14) | (2u << 16) | (0x4u << 18) | ((p->fs_bindful_samp_cnt & 0x3ffu) << 22);
+            out[i++] = (uint32_t)(b_samp & 0xffffffffull);
+            out[i++] = (uint32_t)(b_samp >> 32);
+        }
+        if (b_tex && p->fs_bindful_tex_cnt > 0u) {
+            out[i++] = a640_pm4_type7(0x34u, 3u); /* CP_LOAD_STATE6_FRAG: ST6_CONSTANTS=1, SS6_INDIRECT=2, SB6_FS_TEX=4 */
+            out[i++] = (1u << 14) | (2u << 16) | (0x4u << 18) | ((p->fs_bindful_tex_cnt & 0x3ffu) << 22);
+            out[i++] = (uint32_t)(b_tex & 0xffffffffull);
+            out[i++] = (uint32_t)(b_tex >> 32);
+        }
+    }
 
     /* GFX bindless bases: set 0 (VS) -> 0xab10/0xbb20, set 1 (FS) -> 0xab12/0xbb22 */
     if (p->vs_desc_table_gpu_va) {
