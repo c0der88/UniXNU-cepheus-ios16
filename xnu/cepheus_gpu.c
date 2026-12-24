@@ -36,16 +36,40 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
+#include <sys/fcntl.h>
+#include <sys/vnode.h>
 #include <kern/clock.h>
 #include <machine/machine_routines.h>
 #include <arm/caches_internal.h>
 #include <vm/pmap.h>
 #include <kern/sched_prim.h>
 #include <vm/vm_kern.h>
+#include <IOKit/IOLocks.h>
+#include <libkern/OSAtomic.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
 #include <libkern/crypto/sha2.h>
 #include "cepheus_gpu_vm.h"
+
+static IOLock *gpu_hw_lock;
+
+static void
+gpu_lock(void)
+{
+	if (gpu_hw_lock == NULL) {
+		IOLock *l = IOLockAlloc();
+		if (!OSCompareAndSwapPtr(NULL, l, &gpu_hw_lock)) {
+			IOLockFree(l);
+		}
+	}
+	IOLockLock(gpu_hw_lock);
+}
+
+static void
+gpu_unlock(void)
+{
+	IOLockUnlock(gpu_hw_lock);
+}
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
@@ -1479,8 +1503,8 @@ au_pages(uint32_t off, uint32_t page, unsigned n, uint64_t attr)
 #define AU_USER 0xf43u
 #define AU_RO   0xfc3u
 
-static const uint8_t *
-au_firmware(void)
+static bool
+au_fw_check(const uint8_t *base)
 {
 	static const struct {
 		uint32_t off, size;
@@ -1496,16 +1520,6 @@ au_firmware(void)
 			0x74, 0xa9, 0x48, 0xe8, 0x4f, 0x0a, 0xac, 0x83, 0x0b, 0x31, 0x4e, 0xd0, 0x5d, 0x26, 0x00, 0x6b,
 			0x35, 0x71, 0xc9, 0xa3, 0xf9, 0x06, 0x00, 0xc7, 0x08, 0xca, 0x76, 0xc2, 0x56, 0x12, 0x66, 0x0d } },
 	};
-	DTEntry node;
-	uintptr_t const *reg = NULL;
-	unsigned int size = 0;
-	if (SecureDTLookupEntry(NULL, "/chosen/memory-map", &node) != kSuccess ||
-	    SecureDTGetProperty(node, "RAMDisk", (void const **)&reg, &size) != kSuccess || size < 2 * sizeof(uintptr_t) ||
-	    reg[0] == 0 || reg[1] < AU_FW_END) {
-		printf("CEPHEUS GPU: auto: el cargador no ha entregado el firmware\n");
-		return NULL;
-	}
-	const uint8_t *base = (const uint8_t *)ml_static_ptovirt((vm_offset_t)reg[0]);
 	for (unsigned i = 0; i < sizeof(fw) / sizeof(fw[0]); ++i) {
 		SHA256_CTX ctx;
 		uint8_t sha[SHA256_DIGEST_LENGTH];
@@ -1513,11 +1527,69 @@ au_firmware(void)
 		SHA256_Update(&ctx, base + fw[i].off, fw[i].size);
 		SHA256_Final(sha, &ctx);
 		if (memcmp(sha, fw[i].sha, sizeof(sha)) != 0) {
-			printf("CEPHEUS GPU: auto: el firmware %u de cust no es el esperado: no se usa\n", i);
-			return NULL;
+			return false;
 		}
 	}
-	return base;
+	return true;
+}
+
+static bool
+au_fw_read_file(const char *path, uint8_t *dst, uint32_t expected_size)
+{
+	vnode_t vp = NULLVP;
+	vfs_context_t ctx = vfs_context_kernel();
+	int err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
+	if (err != 0 || vp == NULLVP) {
+		printf("CEPHEUS GPU: firmware open %s err=%d\n", path, err);
+		return false;
+	}
+	int resid = 0;
+	err = vn_rdwr(UIO_READ, vp, (caddr_t)dst, (int)expected_size, 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+	(void)vnode_close(vp, FREAD, ctx);
+	if (err != 0 || resid != 0) {
+		printf("CEPHEUS GPU: firmware read %s err=%d resid=%d\n", path, err, resid);
+		return false;
+	}
+	return true;
+}
+
+static const uint8_t *
+au_firmware(void)
+{
+	static uint8_t *vfs_fw_buf;
+	DTEntry node;
+	uintptr_t const *reg = NULL;
+	unsigned int size = 0;
+	if (SecureDTLookupEntry(NULL, "/chosen/memory-map", &node) == kSuccess &&
+	    SecureDTGetProperty(node, "RAMDisk", (void const **)&reg, &size) == kSuccess && size >= 2 * sizeof(uintptr_t) &&
+	    reg[0] != 0 && reg[1] >= AU_FW_END) {
+		const uint8_t *base = (const uint8_t *)ml_static_ptovirt((vm_offset_t)reg[0]);
+		if (au_fw_check(base)) {
+			printf("CEPHEUS GPU: firmware loaded from raw RAMDisk\n");
+			return base;
+		}
+	}
+	if (!vfs_fw_buf) {
+		vm_offset_t va = 0;
+		if (kmem_alloc(kernel_map, &va, AU_FW_END, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			printf("CEPHEUS GPU: firmware buffer alloc failed\n");
+			return NULL;
+		}
+		vfs_fw_buf = (uint8_t *)va;
+	}
+	bzero(vfs_fw_buf, AU_FW_END);
+	if (!au_fw_read_file("/Developer/fw/a640_gmu.bin", vfs_fw_buf + AU_GMU_OFF, AU_GMU_SIZE) ||
+	    !au_fw_read_file("/Developer/fw/a630_sqe.fw", vfs_fw_buf + AU_SQE_OFF, AU_SQE_SIZE) ||
+	    !au_fw_read_file("/Developer/fw/a640_zap.elf", vfs_fw_buf + AU_ZAP_OFF, AU_ZAP_SIZE)) {
+		printf("CEPHEUS GPU: auto: el cargador no ha entregado el firmware\n");
+		return NULL;
+	}
+	if (!au_fw_check(vfs_fw_buf)) {
+		printf("CEPHEUS GPU: auto: SHA-256 mismatch in /Developer/fw\n");
+		return NULL;
+	}
+	printf("CEPHEUS GPU: firmware loaded from /Developer/fw\n");
+	return vfs_fw_buf;
 }
 
 /* Copies n bytes of the cmd-db (device memory: whole words only). */
@@ -1968,9 +2040,10 @@ au_secure_and_test(const uint8_t *zap)
 }
 
 static bool job_ready;
+static bool job_irq_enabled;
 
 static void
-gpu_cmd_auto(void)
+gpu_cmd_auto_locked(void)
 {
 	static bool tried;
 	if (tried) {
@@ -1985,6 +2058,12 @@ gpu_cmd_auto(void)
 	    au_secure_and_test(fw + AU_ZAP_OFF);
 	job_ready = ok;
 	printf("CEPHEUS GPU: auto: === %s ===\n", ok ? "D1 SUPERADA: la GPU esta lista" : "NO SE HA ENCENDIDO: iOS sigue dibujando con la CPU");
+}
+
+static void
+gpu_cmd_auto(void)
+{
+	gpu_cmd_auto_locked();
 }
 
 /*
@@ -2201,27 +2280,88 @@ job_ok(void)
 	return true;
 }
 
+static uint32_t
+gpu_pm4_odd(uint32_t v)
+{
+	uint32_t p = 1;
+	while (v) {
+		p ^= v & 1u;
+		v >>= 1;
+	}
+	return p;
+}
+
+static uint32_t
+gpu_pm4_type7(uint32_t opcode, uint32_t count)
+{
+	return 0x70000000u | count | (gpu_pm4_odd(count) << 15) | (opcode << 16) | (gpu_pm4_odd(opcode) << 23);
+}
+
+static bool
+job_ensure_irq_locked(void)
+{
+	if (!job_irq_enabled) {
+		if (!job_irq_setup() || !job_wr(AU_CORE(0x38), JOB_INTS)) {
+			return false;
+		}
+		job_irq_enabled = true;
+	}
+	return true;
+}
+
+bool
+cepheus_gpu_ensure_ready(void)
+{
+	gpu_lock();
+	if (!gpu_map()) {
+		gpu_unlock();
+		return false;
+	}
+	if (!job_ready && !job_dead) {
+		gpu_cmd_auto_locked();
+	}
+	bool ok = job_ready && !job_dead;
+	if (ok) {
+		(void)job_ensure_irq_locked();
+	}
+	gpu_unlock();
+	return ok;
+}
+
 uint64_t
 cepheus_gpu_kernel_entry(void)
 {
-	return job_ok() ? (gpu_ram_pa + AU_GL2) | 3 : 0;
+	gpu_lock();
+	uint64_t e = job_ok() ? (gpu_ram_pa + AU_GL2) | 3 : 0;
+	gpu_unlock();
+	return e;
 }
 
 bool
 cepheus_gpu_forget(uint32_t asid)
 {
+	gpu_lock();
+	if (!gpu_smmu) {
+		gpu_unlock();
+		return false;
+	}
 	*(volatile uint32_t *)(gpu_smmu + 0x8610) = asid;               /* TLBIASID, TLBSYNC, TLBSTATUS of bank 0 */
 	__asm__ volatile ("dsb sy" ::: "memory");
 	*(volatile uint32_t *)(gpu_smmu + 0x87f0) = 0;
 	__asm__ volatile ("dsb sy" ::: "memory");
+	bool ok = false;
 	for (unsigned t = 0; t < 1000; ++t) {
 		if (!(gpu_rd(gpu_smmu, 0x87f4) & 1)) {
-			return true;
+			ok = true;
+			break;
 		}
 		delay(10);
 	}
-	printf("CEPHEUS GPU: la SMMU no confirma que ha olvidado la memoria %u\n", asid);
-	return false;
+	if (!ok) {
+		printf("CEPHEUS GPU: la SMMU no confirma que ha olvidado la memoria %u\n", asid);
+	}
+	gpu_unlock();
+	return ok;
 }
 
 /* The fence alone is not enough to change tables: a process can write it. The GPU itself has to say that it is idle. */
@@ -2237,21 +2377,36 @@ job_idle(void)
 	return false;
 }
 
-enum gpu_job_result
-cepheus_gpu_job(uint64_t root, uint32_t asid, const uint32_t *pkt, uint32_t n)
+static enum gpu_job_result
+cepheus_gpu_submit_locked(uint64_t root, uint32_t asid, const uint32_t *pkt, uint32_t n, bool use_irq, uint32_t *out_fence)
 {
-	uint32_t ring[32] = { 0x70460001, 49, 0x70268000 };             /* CACHE_INVALIDATE, then CP_WAIT_FOR_IDLE: nothing left of others */
-	if (!job_ok() || n > 29 || !job_idle() || !gpu_table(root | (uint64_t)asid << 48)) {
+	uint32_t ring[264];
+	if (!job_ok() || n == 0 || n > 256 || !job_idle()) {
 		return GPU_JOB_LOST;
 	}
+	if (use_irq && !job_ensure_irq_locked()) {
+		use_irq = false;
+	}
+	if (!gpu_table(root | (uint64_t)asid << 48)) {
+		return GPU_JOB_LOST;
+	}
+	ring[0] = 0x70460001u;  /* CP_EVENT_WRITE CACHE_INVALIDATE */
+	ring[1] = 49u;
+	ring[2] = 0x70268000u;  /* CP_WAIT_FOR_IDLE */
 	memcpy(ring + 3, pkt, 4 * n);
-	const bool good = job_run(ring, n + 3, false);
+	ring[3 + n] = 0x70268000u;  /* CP_WAIT_FOR_IDLE */
+	const bool good = job_run(ring, n + 4, use_irq);
+	if (out_fence) {
+		*out_fence = job_seq;
+	}
 	if (!good && (job_dead || !job_fsr)) {
+		job_irq_enabled = false;
 		return GPU_JOB_LOST;                                    /* job_reset() has put the kernel's table back */
 	}
 	if (!job_idle()) {
 		printf("CEPHEUS GPU: orden %u: el aviso ha llegado, pero la GPU sigue trabajando\n", job_seq);
 		job_dead = !job_reset();
+		job_irq_enabled = false;
 		return GPU_JOB_LOST;
 	}
 	if (!gpu_table(gpu_ram_pa + AU_GL1)) {
@@ -2259,6 +2414,39 @@ cepheus_gpu_job(uint64_t root, uint32_t asid, const uint32_t *pkt, uint32_t n)
 		return GPU_JOB_LOST;
 	}
 	return good ? GPU_JOB_OK : GPU_JOB_FAULT;
+}
+
+enum gpu_job_result
+cepheus_gpu_job(uint64_t root, uint32_t asid, const uint32_t *pkt, uint32_t n)
+{
+	gpu_lock();
+	enum gpu_job_result r = cepheus_gpu_submit_locked(root, asid, pkt, n, false, NULL);
+	gpu_unlock();
+	return r;
+}
+
+enum gpu_job_result
+cepheus_gpu_submit_ib(uint64_t root, uint32_t asid, uint64_t ib_gpu_va, uint32_t ib_dwords, uint32_t *out_fence)
+{
+	uint32_t ib_pkt[4] = {
+		gpu_pm4_type7(0x3fu, 3u),
+		(uint32_t)ib_gpu_va,
+		(uint32_t)(ib_gpu_va >> 32),
+		ib_dwords & 0xfffffu,
+	};
+	gpu_lock();
+	enum gpu_job_result r = cepheus_gpu_submit_locked(root, asid, ib_pkt, 4, true, out_fence);
+	gpu_unlock();
+	return r;
+}
+
+enum gpu_job_result
+cepheus_gpu_submit_pm4(uint64_t root, uint32_t asid, const uint32_t *pkt, uint32_t n, uint32_t *out_fence)
+{
+	gpu_lock();
+	enum gpu_job_result r = cepheus_gpu_submit_locked(root, asid, pkt, n, true, out_fence);
+	gpu_unlock();
+	return r;
 }
 
 static void
@@ -2452,7 +2640,21 @@ cepheus_gpu_console(const char *line)
 		gpu_cmd_fastboot(gpu_cmd(line, "fastboot"));
 		return;
 	}
+	if (gpu_cmd(line, "vm")) {
+		uint32_t n = 0;
+		if (gpu_words(gpu_cmd(line, "vm"), &n, 1) >= 0 && n <= 0x10000) {
+			gpu_lock();
+			bool ok = job_ok();
+			gpu_unlock();
+			if (ok) {
+				cepheus_gpu_vm_test(n);
+			}
+		}
+		return;
+	}
+	gpu_lock();
 	if (!gpu_map()) {
+		gpu_unlock();
 		printf("CEPHEUS GPU: no se pudieron mapear las ventanas del GCC o del gpucc\n");
 		return;
 	}
@@ -2489,12 +2691,8 @@ cepheus_gpu_console(const char *line)
 	} else if (gpu_cmd(line, "reset")) {
 		if (job_ok()) {
 			job_dead = !job_reset();
+			job_irq_enabled = false;
 			printf("CEPHEUS GPU: %s\n", job_dead ? "reinicio FALLIDO: la GPU queda parada hasta el proximo arranque" : "=== GPU RECUPERADA ===");
-		}
-	} else if (gpu_cmd(line, "vm")) {
-		uint32_t n = 0;
-		if (gpu_words(gpu_cmd(line, "vm"), &n, 1) >= 0 && n <= 0x10000 && job_ok()) {
-			cepheus_gpu_vm_test(n);
 		}
 	} else if (gpu_cmd(line, "bad")) {
 		gpu_cmd_bad(gpu_cmd(line, "bad"));
@@ -2505,6 +2703,7 @@ cepheus_gpu_console(const char *line)
 	} else {
 		printf("CEPHEUS GPU: comandos: survey | g1 | smmu [map|cb N|wtest|gtest] | r | w | wq | wm | poll | ram | rr | rw | el | scm | zap | auto | gic | run N [irq] | reset | vm [N] | bad mem/op/reg/hang | fastboot [warm]\n");
 	}
+	gpu_unlock();
 }
 
 /* Called over and over by the thread that also runs the console, so the two never touch the GPU at the same time. */

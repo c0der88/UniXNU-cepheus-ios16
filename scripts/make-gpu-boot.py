@@ -16,6 +16,7 @@ import argparse
 import hashlib
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -57,6 +58,41 @@ def build_fw_ramdisk(fw_dir: Path, out_fw: Path) -> bytes:
     out_fw.write_bytes(buf)
     print(f"Built {out_fw} ({len(buf)} B, SHA256={hashlib.sha256(buf).hexdigest()})")
     return bytes(buf)
+
+
+def build_hfs_dev_ramdisk(fw_dir: Path, bundle_dir: Path, out_fw: Path) -> bytes:
+    if not bundle_dir.is_dir():
+        raise SystemExit(f"missing metal bundle dir: {bundle_dir}")
+    with tempfile.TemporaryDirectory() as td:
+        stage = Path(td) / "stage"
+        fw_stage = stage / "fw"
+        fw_stage.mkdir(parents=True)
+        for name, _, size, expected_sha in FW_SPECS:
+            data = (fw_dir / name).read_bytes()
+            if len(data) != size:
+                raise SystemExit(f"{name}: size {len(data)} != expected {size}")
+            got_sha = hashlib.sha256(data).hexdigest()
+            if got_sha != expected_sha:
+                raise SystemExit(f"{name}: sha256 {got_sha} != expected {expected_sha}")
+            (fw_stage / name).write_bytes(data)
+        shutil.copytree(bundle_dir, stage / bundle_dir.name, symlinks=True)
+        dmg = Path(td) / "dev.dmg"
+        subprocess.run([
+            "hdiutil", "create",
+            "-srcfolder", str(stage),
+            "-fs", "HFS+",
+            "-format", "UDRW",
+            "-layout", "NONE",
+            "-volname", "CepheusDev",
+            "-size", "8m",
+            "-ov",
+            str(dmg),
+        ], check=True)
+        raw = dmg.read_bytes()
+    out_fw.parent.mkdir(parents=True, exist_ok=True)
+    out_fw.write_bytes(raw)
+    print(f"Built HFS+ /Developer RAMDisk {out_fw} ({len(raw)} B, SHA256={hashlib.sha256(raw).hexdigest()})")
+    return raw
 
 
 def ensure_ramdisk_prop(raw_adt: bytes) -> bytes:
@@ -123,10 +159,15 @@ def main():
     p.add_argument("out_fw", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("--gpu-mode", type=int, default=0, choices=(0, 1))
-    p.add_argument("--metal-mode", type=int, default=1, choices=(0, 1, 2))
+    p.add_argument("--metal-mode", type=int, default=1, choices=(0, 1, 2, 3))
+    p.add_argument("--metal-bundle", type=Path, default=None,
+                   help="Pack HFS+ /Developer RAMDisk containing this .bundle + fw/")
     args = p.parse_args()
 
-    fw_bytes = build_fw_ramdisk(args.fw_dir, args.out_fw)
+    if args.metal_bundle is not None:
+        fw_bytes = build_hfs_dev_ramdisk(args.fw_dir, args.metal_bundle, args.out_fw)
+    else:
+        fw_bytes = build_fw_ramdisk(args.fw_dir, args.out_fw)
     kernel_bytes = args.kernel.read_bytes()
     if len(kernel_bytes) < 2_000_000 or kernel_bytes[:4] != bytes.fromhex("cffaedfe"):
         raise SystemExit("not a valid arm64 Mach-O kernel")

@@ -137,3 +137,40 @@ diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
      "     'IOClass'         = IOCoreSurfaceRoot;"
      "     'IOProviderClass' = IOResources;"
      "     'IOMatchCategory' = IOCoreSurfaceRoot;"
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1001,6 +1001,20 @@
+ 		devfs_kernel_mount(mounthere);
+ 	}
+ #endif /* DEVFS */
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	{
++		uint32_t metal = 0;
++		if (PE_parse_boot_argn("cepheusmetal", &metal, sizeof(metal)) && metal >= 2) {
++			char md0[] = "/dev/md0";
++			char *md0p = md0;
++			int metal_err = kernel_mount("hfs", NULLVP, NULLVP, "/Developer", &md0p, 0,
++			    MNT_RDONLY | MNT_DONTBROWSE | MNT_NOSUID,
++			    KERNEL_MOUNT_NOAUTH | KERNEL_MOUNT_BASESYSTEMROOT, vfs_context_kernel());
++			printf("CEPHEUS METAL: /Developer mount error %d\n", metal_err);
++		}
++	}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+ 
+ #if CONFIG_BASESYSTEMROOT
+ #if CONFIG_IMAGEBOOT
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -264,7 +264,8 @@
+ {
+ 	mount_t mp = vnode_mount(vp);
+ 	*cs_flags |= CS_SIGNED;
+-	if (mp != NULL && (vfs_flags(mp) & MNT_ROOTFS)) {
++	if (mp != NULL && ((vfs_flags(mp) & MNT_ROOTFS) ||
++	    ((vfs_flags(mp) & MNT_RDONLY) && strcmp(vfs_statfs(mp)->f_mntonname, "/Developer") == 0))) {
+ 		*cs_flags |= CS_PLATFORM_BINARY;
+ 	}
+ 	if (cs_blob != cs_blob->csb_ro_addr && cs_blob->csb_entitlements == NULL) {

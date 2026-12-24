@@ -17,6 +17,8 @@
 #include <arm/caches_internal.h>
 #include <vm/pmap.h>
 #include <vm/vm_kern.h>
+#include <IOKit/IOLocks.h>
+#include <libkern/OSAtomic.h>
 #include "cepheus_gpu_vm.h"
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
@@ -25,23 +27,34 @@ extern boolean_t pmap_valid_page(ppnum_t pn);
 #define VM_START        (4ull << 30)
 #define VM_END          (512ull << 30)
 #define VM_TABLE        4096u
-#define VM_CHUNKS       64u             /* shortcut: 64 x 16 KiB of tables, 500 MiB of buffers per process; grow it with D5 */
+#define VM_CHUNKS       GPU_VM_CHUNKS
 #define VM_ASIDS        64u             /* shortcut: 63 processes at a time */
 #define PTE_NEXT        3ull            /* valid, and a table or a page */
 #define PTE_PAGE        0xf43ull        /* measured in D1: accessed, not global, inner shareable, unprivileged, uncached */
 #define PTE_RO          0x80ull
 #define PTE_PA          0x0000fffffffff000ull
 
-struct gpu_vm {
-	uint64_t *l1;
-	uint64_t root;
-	uint32_t asid, used, mapped;            /* used: tables taken from the chunks; mapped: 4 KiB pages */
-	bool stuck;                             /* the SMMU did not confirm: nothing of this space is ever released */
-	vm_offset_t chunk[VM_CHUNKS];
-};
-
 static uint64_t vm_asids = 1;                   /* bit n: ASID n is taken; 0 is the kernel's */
 static int32_t vm_live;                         /* 16 KiB pages that this file has allocated */
+static IOLock *vm_asid_lock;
+
+static void
+vm_lock(void)
+{
+	if (vm_asid_lock == NULL) {
+		IOLock *l = IOLockAlloc();
+		if (!OSCompareAndSwapPtr(NULL, l, &vm_asid_lock)) {
+			IOLockFree(l);
+		}
+	}
+	IOLockLock(vm_asid_lock);
+}
+
+static void
+vm_unlock(void)
+{
+	IOLockUnlock(vm_asid_lock);
+}
 
 static vm_offset_t
 vm_page_new(uint64_t *pa)
@@ -133,13 +146,30 @@ gpu_vm_create(struct gpu_vm *vm)
 {
 	const uint64_t kernel = cepheus_gpu_kernel_entry();
 	bzero(vm, sizeof(*vm));
-	while (vm->asid < VM_ASIDS && (vm_asids >> vm->asid & 1)) {
-		++vm->asid;
-	}
-	if (!kernel || vm->asid == VM_ASIDS || !(vm->l1 = vm_table_new(vm, &vm->root))) {
+	if (!kernel) {
 		return false;
 	}
-	vm_asids |= 1ull << vm->asid;
+	vm_lock();
+	uint32_t asid = 0;
+	while (asid < VM_ASIDS && (vm_asids >> asid & 1)) {
+		++asid;
+	}
+	if (asid == VM_ASIDS) {
+		vm_unlock();
+		return false;
+	}
+	vm_asids |= 1ull << asid;
+	vm_unlock();
+
+	vm->asid = asid;
+	vm->l1 = vm_table_new(vm, &vm->root);
+	if (!vm->l1) {
+		vm_lock();
+		vm_asids &= ~(1ull << asid);
+		vm_unlock();
+		bzero(vm, sizeof(*vm));
+		return false;
+	}
 	vm_set(vm->l1, kernel);
 	return true;
 }
@@ -200,9 +230,24 @@ gpu_vm_destroy(struct gpu_vm *vm)
 	for (uint32_t c = 0; c < VM_CHUNKS && vm->chunk[c]; ++c) {
 		vm_page_drop(vm->chunk[c]);
 	}
-	vm_asids &= ~(1ull << vm->asid);
+	uint32_t asid = vm->asid;
+	vm_lock();
+	vm_asids &= ~(1ull << asid);
+	vm_unlock();
 	bzero(vm, sizeof(*vm));
 	return true;
+}
+
+uint64_t
+gpu_vm_root(const struct gpu_vm *vm)
+{
+	return vm ? vm->root : 0;
+}
+
+uint32_t
+gpu_vm_asid(const struct gpu_vm *vm)
+{
+	return vm ? vm->asid : 0;
 }
 
 /*

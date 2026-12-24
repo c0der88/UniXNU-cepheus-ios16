@@ -81,7 +81,8 @@ if [[ "$MODE" == "full" ]]; then
      "${ROOT}/xnu/0086-xcode27-iig-kernelcontent.patch" \
      "${ROOT}/xnu/0087-stage-cepheus-gpu.sh" "${ROOT}/xnu/0087-cepheus-gpu.patch" \
      "${ROOT}/xnu/cepheus_gpu.c" "${ROOT}/xnu/cepheus_gpu_vm.c" \
-     "${ROOT}/xnu/cepheus_gpu_vm.h" "${ROOT}/xnu/SweetMetal.cpp" \
+     "${ROOT}/xnu/cepheus_gpu_vm.h" "${ROOT}/xnu/cepheus_gpu_abi.h" \
+     "${ROOT}/xnu/SweetMetal.cpp" \
      "$WORK/dxb/patches/"
 
   python3 "${ROOT}/scripts/prepare-performance-patch.py" "$WORK/ios-sweet/xnu/patches" "$WORK/dxb/patches/0083-cepheus-performance.patch"
@@ -124,11 +125,13 @@ if new_p not in s:
 PY
   for f in cepheus_touch.c cepheus_fts_events.h cepheus_clock_status.h cepheus_gpi_layout.h \
            cepheus_i2c_bitbang.h cepheus_soc.c cepheus_soc.h cepheus_cpu_policy.h \
-           cepheus_gpu.c cepheus_gpu_vm.c cepheus_gpu_vm.h; do
+           cepheus_gpu.c cepheus_gpu_vm.c cepheus_gpu_vm.h cepheus_gpu_abi.h; do
     if [[ -f "${ROOT}/xnu/$f" ]]; then
       cp "${ROOT}/xnu/$f" "$WORK/dxb/xnu/bsd/dev/$f"
     fi
   done
+  cp "${ROOT}/xnu/cepheus_gpu_vm.h" "$WORK/dxb/xnu/iokit/Kernel/arm/cepheus_gpu_vm.h"
+  cp "${ROOT}/xnu/cepheus_gpu_abi.h" "$WORK/dxb/xnu/iokit/Kernel/arm/cepheus_gpu_abi.h"
   cp "${ROOT}/xnu/SweetMetal.cpp" "$WORK/dxb/xnu/iokit/Kernel/arm/SweetMetal.cpp"
   rm -f "$WORK/dxb/build/xnu.obj/kernel.development.sweet" \
         "$WORK/dxb/fakeroot/System/Library/Kernels/kernel.development.sweet"
