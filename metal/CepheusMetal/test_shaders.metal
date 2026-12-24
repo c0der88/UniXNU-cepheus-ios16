@@ -36,3 +36,41 @@ fragment float4 cepheus_tri_fs(TriOut in [[stage_in]])
 {
     return in.color;
 }
+
+struct TexQuadOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+struct CepheusQuadTint {
+    float4 tint;
+};
+
+vertex TexQuadOut cepheus_tex_quad_vs(uint vid [[vertex_id]])
+{
+    const float2 pos[4] = {
+        float2(-0.5f, -0.5f),
+        float2( 0.5f, -0.5f),
+        float2(-0.5f,  0.5f),
+        float2( 0.5f,  0.5f),
+    };
+    const float2 uvs[4] = {
+        float2(0.0f, 0.0f),
+        float2(1.0f, 0.0f),
+        float2(0.0f, 1.0f),
+        float2(1.0f, 1.0f),
+    };
+    TexQuadOut out;
+    out.position = float4(pos[vid], 0.0f, 1.0f);
+    out.uv = uvs[vid];
+    return out;
+}
+
+fragment float4 cepheus_tex_quad_fs(
+    TexQuadOut in [[stage_in]],
+    constant CepheusQuadTint &u [[buffer(0)]],
+    texture2d<float> tex [[texture(0)]],
+    sampler samp [[sampler(0)]])
+{
+    return tex.sample(samp, in.uv) * u.tint;
+}
