@@ -336,4 +336,550 @@ static inline uint32_t a640_emit_2d_linear_copy(
     return i;
 }
 
+/*
+ * Pack a 64-byte (16-dword) Adreno 6xx bindless SSBO descriptor matching
+ * Mesa freedreno fd6_image.cc / fd6_view.cc (FMT6_32_UINT = 0x4b,
+ * TILE6_LINEAR, WZYX, A6XX_TEX_BUFFER = 4).
+ */
+static inline void a640_pack_ssbo_desc(uint64_t gpu_va, uint64_t size_bytes, uint32_t out[16]) {
+    for (int k = 0; k < 16; ++k) out[k] = 0u;
+    const uint64_t base = gpu_va & ~0x3full;
+    const uint32_t start_texel = (uint32_t)((gpu_va & 0x3full) / 4u);
+    const uint64_t raw_elems = size_bytes / 4ull;
+    uint32_t elems = raw_elems > 0x07ffffffull ? 0x07ffffffu : (uint32_t)raw_elems;
+    if (elems == 0u) elems = 1u;
+
+    /* SWIZ_X=0, Y=1, Z=2, W=3, MIPLVLS=0, SAMPLES=0, FMT6_32_UINT=0x4b (<<22), SWAP=WZYX(0) */
+    out[0] = (0u << 4) | (1u << 7) | (2u << 10) | (3u << 13) | (0x4bu << 22);
+    out[1] = (elems & 0x7fffu) | ((elems >> 15) << 15);
+    /* STRUCTSIZETEXELS=1 (<<4), STARTOFFSETTEXELS (<<16), A6XX_TEX_BUFFER=4 (<<29) */
+    out[2] = (1u << 4) | ((start_texel & 0x3fu) << 16) | (4u << 29);
+    out[4] = (uint32_t)(base & 0xffffffffull);
+    out[5] = (uint32_t)((base >> 32) & 0x1ffffull);
+}
+
+struct a640_compute_params {
+    uint64_t shader_gpu_va;
+    uint32_t instrlen_blocks;   /* binary_bytes / 128 */
+    uint32_t full_reg_fp;
+    uint32_t half_reg_fp;
+    uint32_t branchstack;
+    uint32_t constlen_vec4s;
+    uint32_t wgid_constid;
+    uint32_t local_id_regid;
+    uint32_t merged_regs;
+    uint32_t double_threadsize;
+    uint64_t desc_table_gpu_va; /* 64-byte aligned table of 64-byte bindless descriptors */
+    const uint32_t *imm_words;
+    uint32_t imm_word_count;
+    uint32_t imm_const_off_vec4;
+    uint32_t local_size[3];
+    uint32_t num_groups[3];
+    uint64_t ts_gpu_va;
+    uint32_t ts_val;
+};
+
+/*
+ * Emit an Adreno 640 compute dispatch using exact Mesa a6xx.xml / fd6_compute.cc
+ * register offsets and CP_LOAD_STATE6_FRAG (0x34) for SB6_CS_SHADER (0xd).
+ */
+static inline uint32_t a640_emit_compute_dispatch(
+    uint32_t *out, uint32_t cap, const struct a640_compute_params *p)
+{
+    uint32_t need = 96u + p->imm_word_count;
+    if (!out || !p || cap < need) return 0u;
+
+    uint32_t i = 0;
+    const uint32_t lx = p->local_size[0] ? p->local_size[0] : 1u;
+    const uint32_t ly = p->local_size[1] ? p->local_size[1] : 1u;
+    const uint32_t lz = p->local_size[2] ? p->local_size[2] : 1u;
+    const uint32_t gx = p->num_groups[0] ? p->num_groups[0] : 1u;
+    const uint32_t gy = p->num_groups[1] ? p->num_groups[1] : 1u;
+    const uint32_t gz = p->num_groups[2] ? p->num_groups[2] : 1u;
+
+    /* CP_SET_MARKER: RM6_COMPUTE (8) */
+    out[i++] = a640_pm4_type7(0x65u, 1u);
+    out[i++] = 8u;
+
+    /* SP_UPDATE_CNTL (0xbb08): clear pending loads */
+    out[i++] = a640_pm4_type4(0xbb08u, 1u);
+    out[i++] = 0xffu;
+
+    /* SP_CS_CONST_CONFIG (0xb987): CONSTLEN shr=2 | ENABLED (bit 8) */
+    uint32_t cl_enc = (p->constlen_vec4s + 3u) >> 2;
+    out[i++] = a640_pm4_type4(0xb987u, 1u);
+    out[i++] = (cl_enc & 0xffu) | (1u << 8);
+
+    /* SP_CS_CONFIG (0xa9bb): BINDLESS_UAV (bit 2) | ENABLED (bit 8) */
+    out[i++] = a640_pm4_type4(0xa9bbu, 1u);
+    out[i++] = (1u << 2) | (1u << 8);
+
+    /* SP_CS_CONST_CONFIG_0 (0xb997) */
+    out[i++] = a640_pm4_type4(0xb997u, 1u);
+    out[i++] = (p->wgid_constid & 0xffu) |
+               (0xfcu << 8) |
+               (0xfcu << 16) |
+               ((p->local_id_regid & 0xffu) << 24);
+
+    /* SP_CS_WGE_CNTL (0xb998): linear_local=0xfc, threadsize = bit 9 */
+    const uint32_t thrsz = p->double_threadsize ? 1u : 0u;
+    out[i++] = a640_pm4_type4(0xb998u, 1u);
+    out[i++] = 0xfcu | (thrsz << 9);
+
+    /* SP_CS_CNTL_0 (0xa9b0) */
+    out[i++] = a640_pm4_type4(0xa9b0u, 1u);
+    out[i++] = ((p->half_reg_fp & 0x3fu) << 1) |
+               ((p->full_reg_fp & 0x3fu) << 7) |
+               ((p->branchstack & 0x7fu) << 13) |
+               (thrsz << 20) |
+               ((p->merged_regs ? 1u : 0u) << 31);
+
+    /* SP_CS_CNTL_1 (0xa9b1): shared_size=1, CONSTANTRAMMODE */
+    const uint32_t cram = p->constlen_vec4s > 192u ? 2u :
+                          p->constlen_vec4s > 128u ? 1u : 0u;
+    out[i++] = a640_pm4_type4(0xa9b1u, 1u);
+    out[i++] = 1u | (cram << 5);
+
+    /* SP_CS_PROGRAM_COUNTER_OFFSET (0xa9b3), SP_CS_BASE (0xa9b4..0xa9b5) */
+    out[i++] = a640_pm4_type4(0xa9b3u, 3u);
+    out[i++] = 0u;
+    out[i++] = (uint32_t)(p->shader_gpu_va & 0xffffffffull);
+    out[i++] = (uint32_t)(p->shader_gpu_va >> 32);
+
+    /* SP_CS_PVT_MEM_PARAM..SIZE (0xa9b6..0xa9b9) + STACK_OFFSET (0xa9bd) */
+    out[i++] = a640_pm4_type4(0xa9b6u, 4u);
+    out[i++] = 0u; out[i++] = 0u; out[i++] = 0u; out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0xa9bdu, 1u);
+    out[i++] = 0u;
+
+    /* SP_CS_INSTR_SIZE (0xa9bc) */
+    const uint32_t instrlen = p->instrlen_blocks ? p->instrlen_blocks : 1u;
+    out[i++] = a640_pm4_type4(0xa9bcu, 1u);
+    out[i++] = instrlen;
+
+    /* CP_LOAD_STATE6_FRAG (0x34): ST6_SHADER (0), SS6_INDIRECT (2), SB6_CS_SHADER (0xd) */
+    out[i++] = a640_pm4_type7(0x34u, 3u);
+    out[i++] = (0u << 14) | (2u << 16) | (0xdu << 18) | (instrlen << 22);
+    out[i++] = (uint32_t)(p->shader_gpu_va & 0xffffffffull);
+    out[i++] = (uint32_t)(p->shader_gpu_va >> 32);
+
+    /* Optional immediate constants via CP_LOAD_STATE6_FRAG (ST6_CONSTANTS=1, SS6_DIRECT=0) */
+    if (p->imm_words && p->imm_word_count >= 4u) {
+        const uint32_t nvec4 = p->imm_word_count / 4u;
+        const uint32_t ndw = nvec4 * 4u;
+        out[i++] = a640_pm4_type7(0x34u, 3u + ndw);
+        out[i++] = (p->imm_const_off_vec4 & 0x3fffu) |
+                   (1u << 14) | (0u << 16) | (0xdu << 18) | (nvec4 << 22);
+        out[i++] = 0u;
+        out[i++] = 0u;
+        for (uint32_t k = 0; k < ndw; ++k) out[i++] = p->imm_words[k];
+    }
+
+    /* Bindless descriptor base 0 (64-byte descriptors = 3) in SP + HLSQ CS mirror */
+    const uint64_t bdesc = (p->desc_table_gpu_va & ~0x3full) | 3ull;
+    out[i++] = a640_pm4_type4(0xa9e8u, 2u);     /* SP_CS_BINDLESS_BASE[0] */
+    out[i++] = (uint32_t)(bdesc & 0xffffffffull);
+    out[i++] = (uint32_t)(bdesc >> 32);
+    out[i++] = a640_pm4_type4(0xb9c0u, 2u);     /* HLSQ_CS_BINDLESS_BASE[0] */
+    out[i++] = (uint32_t)(bdesc & 0xffffffffull);
+    out[i++] = (uint32_t)(bdesc >> 32);
+    out[i++] = a640_pm4_type4(0xbb20u, 2u);     /* HLSQ_BINDLESS_BASE[0] */
+    out[i++] = (uint32_t)(bdesc & 0xffffffffull);
+    out[i++] = (uint32_t)(bdesc >> 32);
+
+    /* SP_CS_NDRANGE_0..6 (0xb990..0xb996) */
+    out[i++] = a640_pm4_type4(0xb990u, 7u);
+    out[i++] = 3u | ((lx - 1u) << 2) | ((ly - 1u) << 12) | ((lz - 1u) << 22);
+    out[i++] = gx * lx;
+    out[i++] = 0u;
+    out[i++] = gy * ly;
+    out[i++] = 0u;
+    out[i++] = gz * lz;
+    out[i++] = 0u;
+
+    /* SP_CS_KERNEL_GROUP_X..Z (0xb999..0xb99b) */
+    out[i++] = a640_pm4_type4(0xb999u, 3u);
+    out[i++] = gx;
+    out[i++] = gy;
+    out[i++] = gz;
+
+    /* CP_EXEC_CS (0x33) */
+    out[i++] = a640_pm4_type7(0x33u, 4u);
+    out[i++] = 0u;
+    out[i++] = gx;
+    out[i++] = gy;
+    out[i++] = gz;
+
+    /* CACHE_FLUSH_TS (0x04) + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE */
+    if (p->ts_gpu_va != 0) {
+        out[i++] = a640_pm4_type7(0x46u, 4u);
+        out[i++] = 0x04u;
+        out[i++] = (uint32_t)(p->ts_gpu_va & 0xffffffffull);
+        out[i++] = (uint32_t)(p->ts_gpu_va >> 32);
+        out[i++] = p->ts_val;
+        out[i++] = a640_pm4_type7(0x12u, 0u);
+    }
+    out[i++] = a640_pm4_type7(0x26u, 0u);
+    return i;
+}
+
+static inline uint32_t a640_f32_bits(float v) {
+    uint32_t u = 0;
+    __builtin_memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+struct a640_draw_params {
+    /* Render target (linear FMT6_8_8_8_8_UNORM) */
+    uint64_t dst_gpu_va;
+    uint32_t width;
+    uint32_t height;
+    uint32_t bytes_per_row;
+    uint32_t color_swap;        /* 0=WZYX, 1=WXYZ (BGRA8 output) */
+
+    /* Vertex shader */
+    uint64_t vs_gpu_va;
+    uint32_t vs_instrlen;
+    uint32_t vs_full_fp;
+    uint32_t vs_half_fp;
+    uint32_t vs_branchstack;
+    uint32_t vs_constlen_vec4s;
+    uint32_t vs_merged_regs;
+    uint32_t vs_vtx_id_regid;
+    uint32_t vs_inst_id_regid;
+    const uint32_t *vs_imm_words;
+    uint32_t vs_imm_word_count;
+    uint32_t vs_imm_const_off_vec4;
+
+    /* Fragment shader */
+    uint64_t fs_gpu_va;
+    uint32_t fs_instrlen;
+    uint32_t fs_full_fp;
+    uint32_t fs_half_fp;
+    uint32_t fs_branchstack;
+    uint32_t fs_constlen_vec4s;
+    uint32_t fs_merged_regs;
+    uint32_t fs_double_threadsize;
+    uint32_t fs_ij_persp_pix_regid;
+    uint32_t fs_mrt0_regid;
+    uint32_t fs_mrt0_half;
+    const uint32_t *fs_imm_words;
+    uint32_t fs_imm_word_count;
+    uint32_t fs_imm_const_off_vec4;
+
+    /* VS -> VPC -> FS linkage (from nm_air_link_vs_fs) */
+    uint32_t stride_in_vpc;
+    uint32_t num_nonpos_var;
+    uint32_t pos_loc;
+    uint32_t psize_loc;
+    uint32_t primid_loc;
+    uint32_t viewid_loc;
+    uint32_t vs_out_count;
+    uint32_t sp_out_reg_count;
+    uint32_t sp_vpc_dst_count;
+    uint32_t vs_out_reg[16];
+    uint32_t vs_vpc_dst[8];
+    uint32_t vpc_interp_mode[8];
+    uint32_t vpc_ps_repl_mode[8];
+    uint32_t varmask[4];
+
+    /* Draw call (non-indexed TRILIST) */
+    uint32_t first_vertex;
+    uint32_t vertex_count;
+    uint32_t instance_count;
+    uint64_t ts_gpu_va;
+    uint32_t ts_val;
+};
+
+/*
+ * Emit an Adreno 640 direct-render (RM6_DIRECT_RENDER, sysmem) 3D triangle list
+ * draw into linear BGRA8/RGBA8 MRT0. Register offsets & bitfields verified against
+ * Mesa freedreno a6xx.xml, adreno_pm4.xml, fd6_emit.h, fd6_draw.cc, fd6_format_table.c.
+ */
+static inline uint32_t a640_emit_3d_draw_simple(
+    uint32_t *out, uint32_t cap, const struct a640_draw_params *p)
+{
+    uint32_t need = 280u + p->vs_imm_word_count + p->fs_imm_word_count;
+    if (!out || !p || cap < need || p->width == 0 || p->height == 0) return 0u;
+
+    uint32_t i = 0;
+    const uint32_t W = p->width;
+    const uint32_t H = p->height;
+    const uint32_t br = ((H - 1u) << 16) | (W - 1u);
+
+    /* RM6_DIRECT_RENDER (1) + A640 1 MiB GMEM CCU + invalidate color & depth */
+    out[i++] = a640_pm4_type7(0x65u, 1u);       /* CP_SET_MARKER */
+    out[i++] = 1u;                              /* RM6_DIRECT_RENDER */
+    out[i++] = a640_pm4_type4(0x8e07u, 1u);     /* RB_CCU_CNTL */
+    out[i++] = 0x700d0400u;
+    out[i++] = a640_pm4_type7(0x46u, 1u);       /* CP_EVENT_WRITE */
+    out[i++] = 0x19u;                           /* PC_CCU_INVALIDATE_COLOR */
+    out[i++] = a640_pm4_type7(0x46u, 1u);       /* CP_EVENT_WRITE */
+    out[i++] = 0x18u;                           /* PC_CCU_INVALIDATE_DEPTH */
+    out[i++] = a640_pm4_type7(0x26u, 0u);       /* CP_WAIT_FOR_IDLE */
+
+    /* SP_UPDATE_CNTL (0xbb08) */
+    out[i++] = a640_pm4_type4(0xbb08u, 1u);
+    out[i++] = 0xffu;
+
+    /* Sysmem bin / MSAA 1x / depth & stencil disabled */
+    out[i++] = a640_pm4_type4(0x8800u, 1u);     /* RB_CNTL: BUFFERS_IN_SYSMEM (3 << 22) */
+    out[i++] = (3u << 22);
+    out[i++] = a640_pm4_type4(0x80a1u, 1u);     /* GRAS_SC_BIN_CNTL */
+    out[i++] = (3u << 22);
+    out[i++] = a640_pm4_type4(0x8801u, 1u);     /* RB_RENDER_CNTL: CCUSINGLECACHELINESIZE=2 */
+    out[i++] = (2u << 3);
+    out[i++] = a640_pm4_type4(0x80a0u, 1u);     /* GRAS_SC_CNTL: CCUSINGLECACHELINESIZE=2 */
+    out[i++] = 2u;
+    out[i++] = a640_pm4_type4(0x80a2u, 3u);     /* GRAS_SC_RAS/DEST_MSAA_CNTL + SAMPLE_POS_CNTL */
+    out[i++] = 0u;
+    out[i++] = 4u;                              /* MSAA_DISABLE */
+    out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0x8802u, 3u);     /* RB_RAS/DEST_MSAA_CNTL + SAMPLE_POS_CNTL */
+    out[i++] = 0u;
+    out[i++] = 4u;                              /* MSAA_DISABLE */
+    out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0x8870u, 3u);     /* RB_DEPTH_PLANE_CNTL..RB_DEPTH_BUFFER_INFO */
+    out[i++] = 0u; out[i++] = 0u; out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0x8094u, 1u);     /* GRAS_SU_DEPTH_PLANE_CNTL */
+    out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0x8880u, 2u);     /* RB_STENCIL_CONTROL + BUFFER_INFO */
+    out[i++] = 0u; out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0x8100u, 1u);     /* GRAS_LRZ_CNTL */
+    out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0x8898u, 1u);     /* RB_LRZ_CNTL */
+    out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0x8890u, 1u);     /* RB_WINDOW_OFFSET */
+    out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0x880eu, 2u);     /* RB_DITHER_CNTL + RB_SRGB_CNTL */
+    out[i++] = 0u; out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0xa98au, 1u);     /* SP_SRGB_CNTL */
+    out[i++] = 0u;
+
+    /* Viewport (Metal Y-up NDC -> Y-down framebuffer, Z 0..1) & scissors */
+    out[i++] = a640_pm4_type4(0x8000u, 2u);     /* GRAS_CL_CNTL + VS_CLIP_CULL_DISTANCE */
+    out[i++] = (1u << 6);                       /* ZERO_GB_SCALE_Z */
+    out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0x8006u, 1u);     /* GRAS_CL_GUARDBAND_CLIP_ADJ */
+    out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0x8090u, 1u);     /* GRAS_SU_CNTL (no culling) */
+    out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0x8010u, 6u);     /* GRAS_CL_VIEWPORT[0] */
+    out[i++] = a640_f32_bits((float)W * 0.5f);
+    out[i++] = a640_f32_bits((float)W * 0.5f);
+    out[i++] = a640_f32_bits((float)H * 0.5f);
+    out[i++] = a640_f32_bits(-(float)H * 0.5f);
+    out[i++] = a640_f32_bits(0.0f);
+    out[i++] = a640_f32_bits(1.0f);
+    out[i++] = a640_pm4_type4(0x8070u, 2u);     /* GRAS_CL_VIEWPORT_ZCLAMP[0] */
+    out[i++] = a640_f32_bits(0.0f);
+    out[i++] = a640_f32_bits(1.0f);
+    out[i++] = a640_pm4_type4(0x80afu, 1u);     /* GRAS_SC_SCREEN_SCISSOR_CNTL */
+    out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0x80b0u, 2u);     /* GRAS_SC_SCREEN_SCISSOR[0] */
+    out[i++] = 0u; out[i++] = br;
+    out[i++] = a640_pm4_type4(0x80d0u, 2u);     /* GRAS_SC_VIEWPORT_SCISSOR[0] */
+    out[i++] = 0u; out[i++] = br;
+    out[i++] = a640_pm4_type4(0x80f0u, 2u);     /* GRAS_SC_WINDOW_SCISSOR_TL/BR */
+    out[i++] = 0u; out[i++] = br;
+
+    /* MRT0 color target */
+    out[i++] = a640_pm4_type4(0x8820u, 8u);     /* RB_MRT[0] */
+    out[i++] = (0xfu << 7);                     /* COMPONENT_ENABLE = 0xf */
+    out[i++] = 0u;                              /* BLEND_CONTROL */
+    out[i++] = 0x30u | ((p->color_swap & 3u) << 13); /* FMT6_8_8_8_8_UNORM | TILE6_LINEAR | swap */
+    out[i++] = p->bytes_per_row >> 6;           /* PITCH */
+    out[i++] = (uint32_t)(((uint64_t)p->bytes_per_row * (uint64_t)H) >> 6); /* ARRAY_PITCH */
+    out[i++] = (uint32_t)(p->dst_gpu_va & 0xffffffffull);
+    out[i++] = (uint32_t)(p->dst_gpu_va >> 32);
+    out[i++] = 0u;                              /* BASE_GMEM */
+    out[i++] = a640_pm4_type4(0x8865u, 1u);     /* RB_BLEND_CNTL: SAMPLE_MASK = 0xffff */
+    out[i++] = (0xffffu << 16);
+    out[i++] = a640_pm4_type4(0xa989u, 1u);     /* SP_BLEND_CNTL */
+    out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0x880cu, 2u);     /* RB_PS_MRT_CNTL + RB_PS_OUTPUT_MASK */
+    out[i++] = 1u;
+    out[i++] = 0xfu;
+    out[i++] = a640_pm4_type4(0xa98bu, 1u);     /* SP_PS_OUTPUT_MASK */
+    out[i++] = 0xfu;
+    out[i++] = a640_pm4_type4(0xa98du, 1u);     /* SP_PS_MRT_CNTL */
+    out[i++] = 1u;
+    out[i++] = a640_pm4_type4(0xa996u, 1u);     /* SP_PS_MRT[0]: FMT6_8_8_8_8_UNORM */
+    out[i++] = 0x30u;
+
+    /* VFD (no vertex buffers; vertex_id / instance_id only) */
+    out[i++] = a640_pm4_type4(0xa000u, 2u);     /* VFD_CNTL_0..1 */
+    out[i++] = 0u;
+    out[i++] = (p->vs_vtx_id_regid & 0xffu) |
+               ((p->vs_inst_id_regid & 0xffu) << 8) |
+               (0xfcu << 16) | (0xfcu << 24);
+    out[i++] = a640_pm4_type4(0xa007u, 1u);     /* VFD_RENDER_MODE */
+    out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0xa009u, 1u);     /* VFD_MODE_CNTL: vertex + instance */
+    out[i++] = 3u;
+    out[i++] = a640_pm4_type4(0xa00eu, 2u);     /* VFD_INDEX_OFFSET + INSTANCE_START_OFFSET */
+    out[i++] = p->first_vertex;
+    out[i++] = 0u;
+
+    /* Disable HS/DS/GS + streamout */
+    out[i++] = a640_pm4_type4(0xa83bu, 1u); out[i++] = 0u; /* SP_HS_CONFIG */
+    out[i++] = a640_pm4_type4(0xa863u, 1u); out[i++] = 0u; /* SP_DS_CONFIG */
+    out[i++] = a640_pm4_type4(0xa894u, 1u); out[i++] = 0u; /* SP_GS_CONFIG */
+    out[i++] = a640_pm4_type4(0xb801u, 3u);                /* SP_HS/DS/GS_CONST_CONFIG */
+    out[i++] = 0u; out[i++] = 0u; out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0x9302u, 2u); out[i++] = 0u; out[i++] = 0u; /* VPC_GS/DS_CNTL */
+    out[i++] = a640_pm4_type4(0x9305u, 2u); out[i++] = 0u; out[i++] = 1u; /* VPC_SO_CNTL + OVERRIDE */
+    out[i++] = a640_pm4_type4(0x9b00u, 1u); out[i++] = 0u; /* PC_CNTL */
+    out[i++] = a640_pm4_type4(0x9b02u, 3u);                /* PC_GS/HS/DS_CNTL */
+    out[i++] = 0u; out[i++] = 0u; out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0x9b06u, 1u); out[i++] = 0u; /* PC_PRIMITIVE_CNTL_6 */
+
+    /* VS state */
+    const uint32_t vs_instrlen = p->vs_instrlen ? p->vs_instrlen : 1u;
+    out[i++] = a640_pm4_type4(0xa800u, 1u);     /* SP_VS_CNTL_0 */
+    out[i++] = ((p->vs_half_fp & 0x3fu) << 1) |
+               ((p->vs_full_fp & 0x3fu) << 7) |
+               ((p->vs_branchstack & 0x7fu) << 13) |
+               ((p->vs_merged_regs ? 1u : 0u) << 31);
+    out[i++] = a640_pm4_type4(0xa802u, 1u);     /* SP_VS_OUTPUT_CNTL */
+    out[i++] = p->vs_out_count & 0x3fu;
+    if (p->sp_out_reg_count > 0 && p->sp_out_reg_count <= 16u) {
+        out[i++] = a640_pm4_type4(0xa803u, p->sp_out_reg_count); /* SP_VS_OUTPUT[0..] */
+        for (uint32_t k = 0; k < p->sp_out_reg_count; ++k) out[i++] = p->vs_out_reg[k];
+    }
+    if (p->sp_vpc_dst_count > 0 && p->sp_vpc_dst_count <= 8u) {
+        out[i++] = a640_pm4_type4(0xa813u, p->sp_vpc_dst_count); /* SP_VS_VPC_DEST[0..] */
+        for (uint32_t k = 0; k < p->sp_vpc_dst_count; ++k) out[i++] = p->vs_vpc_dst[k];
+    }
+    out[i++] = a640_pm4_type4(0xa81bu, 7u);     /* PC_OFF, BASE, PVT_MEM_PARAM/BASE/SIZE */
+    out[i++] = 0u;
+    out[i++] = (uint32_t)(p->vs_gpu_va & 0xffffffffull);
+    out[i++] = (uint32_t)(p->vs_gpu_va >> 32);
+    out[i++] = 0u; out[i++] = 0u; out[i++] = 0u; out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0xa823u, 3u);     /* SP_VS_CONFIG, INSTR_SIZE, PVT_MEM_STACK_OFFSET */
+    out[i++] = (1u << 8);                       /* ENABLED */
+    out[i++] = vs_instrlen;
+    out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0xb800u, 1u);     /* SP_VS_CONST_CONFIG */
+    out[i++] = (((p->vs_constlen_vec4s + 3u) >> 2) & 0xffu) | (1u << 8);
+
+    /* VPC + PC linkage */
+    out[i++] = a640_pm4_type4(0x9301u, 1u);     /* VPC_VS_CNTL */
+    out[i++] = (p->stride_in_vpc & 0xffu) |
+               ((p->pos_loc & 0xffu) << 8) |
+               ((p->psize_loc & 0xffu) << 16);
+    out[i++] = a640_pm4_type4(0x9101u, 1u);     /* VPC_VS_CLIP_CULL_CNTL */
+    out[i++] = (0xffu << 16) | (0xffu << 24);
+    out[i++] = a640_pm4_type4(0x9104u, 1u);     /* VPC_VS_SIV_CNTL */
+    out[i++] = 0xffu | (0xffu << 8);
+    out[i++] = a640_pm4_type4(0x9b01u, 1u);     /* PC_VS_CNTL */
+    out[i++] = p->stride_in_vpc & 0xffu;
+    out[i++] = a640_pm4_type4(0x9304u, 1u);     /* VPC_PS_CNTL */
+    out[i++] = (p->num_nonpos_var & 0xffu) |
+               ((p->primid_loc & 0xffu) << 8) |
+               ((p->num_nonpos_var ? 1u : 0u) << 16) |
+               ((p->viewid_loc & 0xffu) << 24);
+    out[i++] = a640_pm4_type4(0x9200u, 8u);     /* VPC_VARYING_INTERP_MODE[0..7] */
+    for (uint32_t k = 0; k < 8u; ++k) out[i++] = p->vpc_interp_mode[k];
+    out[i++] = a640_pm4_type4(0x9208u, 8u);     /* VPC_VARYING_REPLACE_MODE[0..7] */
+    for (uint32_t k = 0; k < 8u; ++k) out[i++] = p->vpc_ps_repl_mode[k];
+    out[i++] = a640_pm4_type4(0x9212u, 4u);     /* VPC_VARYING_LM_TRANSFER_CNTL[0..3] */
+    for (uint32_t k = 0; k < 4u; ++k) out[i++] = ~p->varmask[k];
+
+    /* FS state */
+    const uint32_t fs_instrlen = p->fs_instrlen ? p->fs_instrlen : 1u;
+    const uint32_t fs_thrsz = p->fs_double_threadsize ? 1u : 0u;
+    out[i++] = a640_pm4_type4(0xa980u, 1u);     /* SP_PS_CNTL_0 */
+    out[i++] = ((p->fs_half_fp & 0x3fu) << 1) |
+               ((p->fs_full_fp & 0x3fu) << 7) |
+               ((p->fs_branchstack & 0x7fu) << 13) |
+               (fs_thrsz << 20) |
+               ((p->num_nonpos_var ? 1u : 0u) << 22) |
+               (1u << 24) |                     /* INOUTREGOVERLAP */
+               ((p->fs_merged_regs ? 1u : 0u) << 31);
+    out[i++] = a640_pm4_type4(0xa982u, 7u);     /* PC_OFF, BASE, PVT_MEM_PARAM/BASE/SIZE */
+    out[i++] = 0u;
+    out[i++] = (uint32_t)(p->fs_gpu_va & 0xffffffffull);
+    out[i++] = (uint32_t)(p->fs_gpu_va >> 32);
+    out[i++] = 0u; out[i++] = 0u; out[i++] = 0u; out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0xa9a9u, 1u);     /* SP_PS_PVT_MEM_STACK_OFFSET */
+    out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0xab04u, 2u);     /* SP_PS_CONFIG, INSTR_SIZE */
+    out[i++] = (1u << 8);                       /* ENABLED */
+    out[i++] = fs_instrlen;
+    out[i++] = a640_pm4_type4(0xbb10u, 1u);     /* SP_PS_CONST_CONFIG */
+    out[i++] = (((p->fs_constlen_vec4s + 3u) >> 2) & 0xffu) | (1u << 8);
+    out[i++] = a640_pm4_type4(0xa98cu, 1u);     /* SP_PS_OUTPUT_CNTL */
+    out[i++] = (0xfcu << 8) | (0xfcu << 16) | (0xfcu << 24);
+    out[i++] = a640_pm4_type4(0xa98eu, 1u);     /* SP_PS_OUTPUT[0] */
+    out[i++] = (p->fs_mrt0_regid & 0xffu) | (p->fs_mrt0_half ? (1u << 8) : 0u);
+    out[i++] = a640_pm4_type4(0xa99eu, 1u);     /* SP_PS_INITIAL_TEX_LOAD_CNTL */
+    out[i++] = 0u;
+    out[i++] = a640_pm4_type4(0xb980u, 1u);     /* SP_PS_WAVE_CNTL */
+    out[i++] = fs_thrsz | (p->num_nonpos_var ? 2u : 0u);
+    out[i++] = a640_pm4_type4(0xb983u, 4u);     /* SP_REG_PROG_ID_0..3 */
+    out[i++] = 0xfcfcfcfcu;
+    out[i++] = (p->fs_ij_persp_pix_regid & 0xffu) | 0xfcfcfc00u;
+    out[i++] = 0xfcfcfcfcu;
+    out[i++] = 0xfcfcfcfcu;
+
+    const uint32_t has_ij = (p->fs_ij_persp_pix_regid != 0xfcu) ? 1u : 0u;
+    out[i++] = a640_pm4_type4(0x8005u, 1u);     /* GRAS_CL_INTERP_CNTL */
+    out[i++] = has_ij;
+    out[i++] = a640_pm4_type4(0x8809u, 3u);     /* RB_INTERP_CNTL, RB_PS_INPUT_CNTL, RB_PS_OUTPUT_CNTL */
+    out[i++] = has_ij | (p->num_nonpos_var ? (1u << 10) : 0u);
+    out[i++] = 0u;
+    out[i++] = 0u;
+
+    /* Load VS shader & immediates via CP_LOAD_STATE6_GEOM (0x32), SB6_VS_SHADER (0x8) */
+    out[i++] = a640_pm4_type7(0x32u, 3u);
+    out[i++] = (0u << 14) | (2u << 16) | (0x8u << 18) | (vs_instrlen << 22);
+    out[i++] = (uint32_t)(p->vs_gpu_va & 0xffffffffull);
+    out[i++] = (uint32_t)(p->vs_gpu_va >> 32);
+    if (p->vs_imm_words && p->vs_imm_word_count >= 4u) {
+        const uint32_t nvec4 = p->vs_imm_word_count / 4u;
+        const uint32_t ndw = nvec4 * 4u;
+        out[i++] = a640_pm4_type7(0x32u, 3u + ndw);
+        out[i++] = (p->vs_imm_const_off_vec4 & 0x3fffu) |
+                   (1u << 14) | (0u << 16) | (0x8u << 18) | (nvec4 << 22);
+        out[i++] = 0u;
+        out[i++] = 0u;
+        for (uint32_t k = 0; k < ndw; ++k) out[i++] = p->vs_imm_words[k];
+    }
+
+    /* Load FS shader & immediates via CP_LOAD_STATE6_FRAG (0x34), SB6_FS_SHADER (0xc) */
+    out[i++] = a640_pm4_type7(0x34u, 3u);
+    out[i++] = (0u << 14) | (2u << 16) | (0xcu << 18) | (fs_instrlen << 22);
+    out[i++] = (uint32_t)(p->fs_gpu_va & 0xffffffffull);
+    out[i++] = (uint32_t)(p->fs_gpu_va >> 32);
+    if (p->fs_imm_words && p->fs_imm_word_count >= 4u) {
+        const uint32_t nvec4 = p->fs_imm_word_count / 4u;
+        const uint32_t ndw = nvec4 * 4u;
+        out[i++] = a640_pm4_type7(0x34u, 3u + ndw);
+        out[i++] = (p->fs_imm_const_off_vec4 & 0x3fffu) |
+                   (1u << 14) | (0u << 16) | (0xcu << 18) | (nvec4 << 22);
+        out[i++] = 0u;
+        out[i++] = 0u;
+        for (uint32_t k = 0; k < ndw; ++k) out[i++] = p->fs_imm_words[k];
+    }
+
+    /* CP_DRAW_INDX_OFFSET (0x38, 3 words): DI_PT_TRILIST (4) | DI_SRC_SEL_AUTO_INDEX (2 << 6) */
+    out[i++] = a640_pm4_type7(0x38u, 3u);
+    out[i++] = 4u | (2u << 6);
+    out[i++] = p->instance_count ? p->instance_count : 1u;
+    out[i++] = p->vertex_count;
+
+    /* Flush color cache TS (always 4 words!) + WAIT_MEM_WRITES + WFI */
+    if (p->ts_gpu_va != 0) {
+        out[i++] = a640_pm4_type7(0x46u, 4u);
+        out[i++] = 0x1du;                       /* PC_CCU_FLUSH_COLOR_TS */
+        out[i++] = (uint32_t)(p->ts_gpu_va & 0xffffffffull);
+        out[i++] = (uint32_t)(p->ts_gpu_va >> 32);
+        out[i++] = p->ts_val;
+        out[i++] = a640_pm4_type7(0x12u, 0u);
+    }
+    out[i++] = a640_pm4_type7(0x26u, 0u);
+    return i;
+}
+
 #endif /* CEPHEUS_A640_PM4_USER_H */

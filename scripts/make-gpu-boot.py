@@ -76,6 +76,12 @@ def build_hfs_dev_ramdisk(fw_dir: Path, bundle_dir: Path, out_fw: Path) -> bytes
                 raise SystemExit(f"{name}: sha256 {got_sha} != expected {expected_sha}")
             (fw_stage / name).write_bytes(data)
         shutil.copytree(bundle_dir, stage / bundle_dir.name, symlinks=True)
+        test_mtlb = bundle_dir.parent / "test-shaders.metallib"
+        if test_mtlb.is_file():
+            shutil.copy2(test_mtlb, stage / "test-shaders.metallib")
+            print(f"Staged {test_mtlb.name} ({test_mtlb.stat().st_size} B) into /Developer")
+        total_bytes = sum(f.stat().st_size for f in stage.rglob("*") if f.is_file())
+        size_mb = max(8, ((total_bytes + 4 * 1024 * 1024 - 1) // (1024 * 1024) + 3) & ~3)
         dmg = Path(td) / "dev.dmg"
         subprocess.run([
             "hdiutil", "create",
@@ -84,7 +90,7 @@ def build_hfs_dev_ramdisk(fw_dir: Path, bundle_dir: Path, out_fw: Path) -> bytes
             "-format", "UDRW",
             "-layout", "NONE",
             "-volname", "CepheusDev",
-            "-size", "8m",
+            "-size", f"{size_mb}m",
             "-ov",
             str(dmg),
         ], check=True)

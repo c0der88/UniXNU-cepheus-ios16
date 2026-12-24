@@ -28,6 +28,7 @@
 #include <sys/sysctl.h>
 #include "cepheus_gpu_abi.h"
 #include "CepheusA640PM4.h"
+#include "air_to_nir_cabi.h"
 
 @interface _MTLDevice : NSObject
 @end
@@ -85,6 +86,12 @@ static int getMetalMode(void) {
 @class CepheusMetalCommandBuffer;
 @class CepheusMetalBuffer;
 @class CepheusMetalTexture;
+@class CepheusMetalLibrary;
+@class CepheusMetalFunction;
+@class CepheusMetalComputePipelineState;
+@class CepheusMetalComputeCommandEncoder;
+@class CepheusMetalRenderPipelineState;
+@class CepheusMetalRenderCommandEncoder;
 
 @interface CepheusMetalDevice : _MTLDevice {
 @public
@@ -94,6 +101,7 @@ static int getMetalMode(void) {
     BOOL _ready;
     BOOL _connClosed;
     uint64_t _registryID;
+    NmAirCompiler *_airCompiler;
 }
 - (instancetype)initWithAcceleratorPort:(unsigned)port;
 - (void)klogf:(const char *)fmt, ... __attribute__((format(printf, 1, 2)));
@@ -119,6 +127,10 @@ static int getMetalMode(void) {
 - (id)newBufferWithBytes:(const void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options;
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor;
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane;
+- (id)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error;
+- (id)newLibraryWithNSData:(NSData *)data error:(NSError **)error;
+- (id)newComputePipelineStateWithFunction:(CepheusMetalFunction *)computeFunction error:(NSError **)error;
+- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error;
 @end
 
 /* ----------------------------- CepheusMetalBuffer ----------------------------- */
@@ -305,6 +317,312 @@ static int getMetalMode(void) {
 }
 @end
 
+/* ----------------------- CepheusMetalLibrary / Function ----------------------- */
+@interface CepheusMetalFunction : NSObject
+@property (nonatomic, readonly, strong) CepheusMetalDevice *device;
+@property (nonatomic, readonly, strong) NSData *metallibData;
+@property (nonatomic, readonly, copy) NSString *name;
+@property (nonatomic, readonly) MTLFunctionType functionType;
+@property (nonatomic, copy) NSString *label;
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device metallib:(NSData *)data name:(NSString *)name stage:(uint32_t)stage;
+@end
+
+@implementation CepheusMetalFunction
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device metallib:(NSData *)data name:(NSString *)name stage:(uint32_t)stage {
+    self = [super init];
+    if (!self) return nil;
+    _device = device;
+    _metallibData = data;
+    _name = [name copy];
+    switch (stage) {
+        case NM_AIR_STAGE_VERTEX:   _functionType = MTLFunctionTypeVertex; break;
+        case NM_AIR_STAGE_FRAGMENT: _functionType = MTLFunctionTypeFragment; break;
+        case NM_AIR_STAGE_COMPUTE:  _functionType = MTLFunctionTypeKernel; break;
+        default:                    _functionType = MTLFunctionTypeKernel; break;
+    }
+    return self;
+}
+@end
+
+@interface CepheusMetalLibrary : NSObject
+@property (nonatomic, readonly, strong) CepheusMetalDevice *device;
+@property (nonatomic, readonly, strong) NSData *metallibData;
+@property (nonatomic, readonly, copy) NSArray<NSString *> *functionNames;
+@property (nonatomic, copy) NSString *label;
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device data:(NSData *)data error:(NSError **)error;
+- (CepheusMetalFunction *)newFunctionWithName:(NSString *)functionName;
+@end
+
+@implementation CepheusMetalLibrary {
+    NSMutableDictionary<NSString *, NSNumber *> *_stages;
+}
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device data:(NSData *)data error:(NSError **)error {
+    self = [super init];
+    if (!self || !device || !data || data.length == 0) {
+        if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:NM_AIR_ERR_INVALID_MTLB userInfo:@{NSLocalizedDescriptionKey: @"Empty metallib data"}];
+        return nil;
+    }
+    NmAirFunctionDesc *funcs = NULL;
+    uint32_t count = 0;
+    NmAirStatus st = nm_air_metallib_list_functions((const uint8_t *)data.bytes, data.length, 0, &funcs, &count);
+    if (st != NM_AIR_OK || count == 0) {
+        if (funcs) nm_air_metallib_free_functions(funcs);
+        if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:st userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Invalid metallib (status=%d)", st]}];
+        return nil;
+    }
+    _device = device;
+    _metallibData = [data copy];
+    _stages = [NSMutableDictionary dictionaryWithCapacity:count];
+    NSMutableArray<NSString *> *names = [NSMutableArray arrayWithCapacity:count];
+    for (uint32_t i = 0; i < count; ++i) {
+        if (funcs[i].name) {
+            NSString *n = [NSString stringWithUTF8String:funcs[i].name];
+            if (n) {
+                [names addObject:n];
+                _stages[n] = @(funcs[i].stage);
+            }
+        }
+    }
+    nm_air_metallib_free_functions(funcs);
+    _functionNames = [names copy];
+    return self;
+}
+- (CepheusMetalFunction *)newFunctionWithName:(NSString *)functionName {
+    if (!functionName) return nil;
+    NSNumber *stage = _stages[functionName];
+    if (!stage) return nil;
+    return [[CepheusMetalFunction alloc] initWithDevice:_device metallib:_metallibData name:functionName stage:stage.unsignedIntValue];
+}
+@end
+
+/* ------------------- CepheusMetalComputePipelineState ------------------- */
+@interface CepheusMetalComputePipelineState : NSObject {
+@public
+    CepheusMetalBuffer *_shaderBO;
+    uint32_t _instrlenBlocks;
+    uint32_t _fullRegFP;
+    uint32_t _halfRegFP;
+    uint32_t _branchstack;
+    uint32_t _constlenVec4s;
+    uint32_t _wgidConstID;
+    uint32_t _localIdRegID;
+    uint32_t _mergedRegs;
+    uint32_t _doubleThreadsize;
+    uint32_t _localSize[3];
+    uint32_t _immConstOffVec4;
+    NSData *_immWordsData;
+    uint32_t _immWordCount;
+    uint32_t _bufSlotMap[32];
+}
+@property (nonatomic, readonly, strong) CepheusMetalDevice *device;
+@property (nonatomic, readonly, copy) NSString *label;
+@property (nonatomic, readonly) NSUInteger maxTotalThreadsPerThreadgroup;
+@property (nonatomic, readonly) NSUInteger threadExecutionWidth;
+@property (nonatomic, readonly) uint64_t compileMicros;
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device function:(CepheusMetalFunction *)fn localSizeOverride:(const uint32_t[3])ls error:(NSError **)error;
+@end
+
+@implementation CepheusMetalComputePipelineState
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device function:(CepheusMetalFunction *)fn localSizeOverride:(const uint32_t[3])ls error:(NSError **)error {
+    self = [super init];
+    if (!self || !device || !fn || !device->_airCompiler) {
+        if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:NM_AIR_ERR_BACKEND_UNAVAILABLE userInfo:@{NSLocalizedDescriptionKey: @"AIR compiler unavailable"}];
+        return nil;
+    }
+    for (int k = 0; k < 32; ++k) _bufSlotMap[k] = (uint32_t)k;
+
+    NmAirCompileRequest req = {};
+    req.metallib_bytes = (const uint8_t *)fn.metallibData.bytes;
+    req.metallib_size = fn.metallibData.length;
+    req.function_name = fn.name.UTF8String;
+    req.flags = NM_AIR_FLAG_BINDLESS;
+    if (ls && ls[0] && ls[1] && ls[2]) {
+        req.local_size_override[0] = ls[0];
+        req.local_size_override[1] = ls[1];
+        req.local_size_override[2] = ls[2];
+    } else {
+        req.local_size_override[0] = 64;
+        req.local_size_override[1] = 1;
+        req.local_size_override[2] = 1;
+    }
+
+    NmAirCompiledShader sh = {};
+    uint64_t t0 = nowMicros();
+    NmAirStatus st = nm_air_compile(device->_airCompiler, &req, &sh);
+    _compileMicros = nowMicros() - t0;
+    if (st != NM_AIR_OK || !sh.ir3_bytes || sh.ir3_byte_count == 0) {
+        NSString *msg = sh.error_detail_utf8
+            ? [NSString stringWithUTF8String:sh.error_detail_utf8]
+            : [NSString stringWithFormat:@"AIR->IR3 compile failed (status=%d)", st];
+        nm_air_shader_free(&sh);
+        if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:st userInfo:@{NSLocalizedDescriptionKey: msg ?: @"compile error"}];
+        return nil;
+    }
+
+    _device = device;
+    _label = [fn.name copy];
+    NSUInteger boLen = sh.ir3_byte_count < 16384 ? 16384 : ((sh.ir3_byte_count + 4095u) & ~4095u);
+    _shaderBO = [[CepheusMetalBuffer alloc] initWithDevice:device length:boLen options:MTLResourceStorageModeShared];
+    if (!_shaderBO || !_shaderBO.contents) {
+        nm_air_shader_free(&sh);
+        if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:NM_AIR_ERR_OUT_OF_MEMORY userInfo:@{NSLocalizedDescriptionKey: @"Failed to allocate shader BO"}];
+        return nil;
+    }
+    memset(_shaderBO.contents, 0, boLen);
+    memcpy(_shaderBO.contents, sh.ir3_bytes, sh.ir3_byte_count);
+
+    const NmAirReflection *r = &sh.reflection;
+    _instrlenBlocks = r->instrlen_blocks ? r->instrlen_blocks : (uint32_t)((sh.ir3_byte_count + 127u) / 128u);
+    _fullRegFP = r->full_reg_footprint;
+    _halfRegFP = r->half_reg_footprint;
+    _branchstack = r->branchstack;
+    _constlenVec4s = r->constlen_vec4s;
+    _wgidConstID = r->cs_wgid_constid;
+    _localIdRegID = r->cs_local_id_regid;
+    _mergedRegs = (r->flags & NM_AIR_REFL_MERGED_REGS) ? 1u : 0u;
+    _doubleThreadsize = (r->flags & NM_AIR_REFL_DOUBLE_THREADSIZE) ? 1u : 0u;
+    _localSize[0] = r->local_size[0] ? r->local_size[0] : req.local_size_override[0];
+    _localSize[1] = r->local_size[1] ? r->local_size[1] : req.local_size_override[1];
+    _localSize[2] = r->local_size[2] ? r->local_size[2] : req.local_size_override[2];
+    _immConstOffVec4 = r->imm_const_offset_vec4;
+    if (r->imm_words && r->imm_word_count > 0) {
+        _immWordCount = r->imm_word_count;
+        _immWordsData = [NSData dataWithBytes:r->imm_words length:(NSUInteger)r->imm_word_count * sizeof(uint32_t)];
+    }
+    for (uint32_t i = 0; i < r->binding_count; ++i) {
+        const NmAirBinding *b = &r->bindings[i];
+        if ((b->kind == NM_AIR_BIND_BUFFER_DEVICE || b->kind == NM_AIR_BIND_BUFFER_CONSTANT) &&
+            b->metal_index < 32u && b->desc_slot < 32u) {
+            _bufSlotMap[b->metal_index] = b->desc_slot;
+        }
+    }
+    _maxTotalThreadsPerThreadgroup = 1024;
+    _threadExecutionWidth = _doubleThreadsize ? 128 : 64;
+
+    nm_air_shader_free(&sh);
+    return self;
+}
+@end
+
+/* ------------------- CepheusMetalRenderPipelineState ------------------- */
+@interface CepheusMetalRenderPipelineState : NSObject {
+@public
+    CepheusMetalBuffer *_vsBO;
+    CepheusMetalBuffer *_fsBO;
+    uint32_t _vsInstrlen, _vsFullFP, _vsHalfFP, _vsBranchstack, _vsConstlen, _vsMerged;
+    uint32_t _vsVtxIdReg, _vsInstIdReg, _vsImmConstOff, _vsImmWordCount;
+    NSData *_vsImmWords;
+    uint32_t _fsInstrlen, _fsFullFP, _fsHalfFP, _fsBranchstack, _fsConstlen, _fsMerged, _fsDoubleThreadsize;
+    uint32_t _fsIjPerspPixReg, _fsMrt0Reg, _fsMrt0Half, _fsImmConstOff, _fsImmWordCount;
+    NSData *_fsImmWords;
+    NmAirVsFsLinkage _link;
+}
+@property (nonatomic, readonly, strong) CepheusMetalDevice *device;
+@property (nonatomic, readonly, copy) NSString *label;
+@property (nonatomic, readonly) uint64_t compileMicros;
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device descriptor:(MTLRenderPipelineDescriptor *)desc error:(NSError **)error;
+@end
+
+@implementation CepheusMetalRenderPipelineState
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device descriptor:(MTLRenderPipelineDescriptor *)desc error:(NSError **)error {
+    self = [super init];
+    if (!self || !device || !desc || !device->_airCompiler) {
+        if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:NM_AIR_ERR_BACKEND_UNAVAILABLE userInfo:@{NSLocalizedDescriptionKey: @"Render pipeline prerequisites missing"}];
+        return nil;
+    }
+    CepheusMetalFunction *vsFn = (CepheusMetalFunction *)desc.vertexFunction;
+    CepheusMetalFunction *fsFn = (CepheusMetalFunction *)desc.fragmentFunction;
+    if (!vsFn || !fsFn) {
+        if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:NM_AIR_ERR_INVALID_ARGUMENT userInfo:@{NSLocalizedDescriptionKey: @"Missing VS or FS function"}];
+        return nil;
+    }
+
+    NmAirCompileRequest vsReq = {};
+    vsReq.metallib_bytes = (const uint8_t *)vsFn.metallibData.bytes;
+    vsReq.metallib_size = vsFn.metallibData.length;
+    vsReq.function_name = vsFn.name.UTF8String;
+    vsReq.flags = NM_AIR_FLAG_BINDLESS;
+
+    NmAirCompileRequest fsReq = {};
+    fsReq.metallib_bytes = (const uint8_t *)fsFn.metallibData.bytes;
+    fsReq.metallib_size = fsFn.metallibData.length;
+    fsReq.function_name = fsFn.name.UTF8String;
+    fsReq.flags = NM_AIR_FLAG_BINDLESS;
+
+    NmAirCompiledShader vsSh = {}, fsSh = {};
+    uint64_t t0 = nowMicros();
+    NmAirStatus st = nm_air_compile(device->_airCompiler, &vsReq, &vsSh);
+    if (st == NM_AIR_OK) {
+        st = nm_air_compile(device->_airCompiler, &fsReq, &fsSh);
+    }
+    if (st == NM_AIR_OK) {
+        st = nm_air_link_vs_fs(&vsSh.reflection, &fsSh.reflection, &_link);
+    }
+    _compileMicros = nowMicros() - t0;
+
+    if (st != NM_AIR_OK || !vsSh.ir3_bytes || !fsSh.ir3_bytes) {
+        NSString *msg = [NSString stringWithFormat:@"VS/FS compile/link failed status=%d", st];
+        nm_air_shader_free(&vsSh);
+        nm_air_shader_free(&fsSh);
+        if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:st userInfo:@{NSLocalizedDescriptionKey: msg}];
+        return nil;
+    }
+
+    _device = device;
+    _label = [desc.label copy];
+    NSUInteger vsLen = vsSh.ir3_byte_count < 16384 ? 16384 : ((vsSh.ir3_byte_count + 4095u) & ~4095u);
+    NSUInteger fsLen = fsSh.ir3_byte_count < 16384 ? 16384 : ((fsSh.ir3_byte_count + 4095u) & ~4095u);
+    _vsBO = [[CepheusMetalBuffer alloc] initWithDevice:device length:vsLen options:MTLResourceStorageModeShared];
+    _fsBO = [[CepheusMetalBuffer alloc] initWithDevice:device length:fsLen options:MTLResourceStorageModeShared];
+    if (!_vsBO || !_vsBO.contents || !_fsBO || !_fsBO.contents) {
+        nm_air_shader_free(&vsSh);
+        nm_air_shader_free(&fsSh);
+        if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:NM_AIR_ERR_OUT_OF_MEMORY userInfo:@{NSLocalizedDescriptionKey: @"Failed to allocate VS/FS shader BO"}];
+        return nil;
+    }
+    memset(_vsBO.contents, 0, vsLen);
+    memcpy(_vsBO.contents, vsSh.ir3_bytes, vsSh.ir3_byte_count);
+    memset(_fsBO.contents, 0, fsLen);
+    memcpy(_fsBO.contents, fsSh.ir3_bytes, fsSh.ir3_byte_count);
+
+    const NmAirReflection *vr = &vsSh.reflection;
+    _vsInstrlen = vr->instrlen_blocks ? vr->instrlen_blocks : (uint32_t)((vsSh.ir3_byte_count + 127u) / 128u);
+    _vsFullFP = vr->full_reg_footprint;
+    _vsHalfFP = vr->half_reg_footprint;
+    _vsBranchstack = vr->branchstack;
+    _vsConstlen = vr->constlen_vec4s;
+    _vsMerged = (vr->flags & NM_AIR_REFL_MERGED_REGS) ? 1u : 0u;
+    _vsVtxIdReg = vr->vs_vertex_id_regid;
+    _vsInstIdReg = vr->vs_instance_id_regid;
+    _vsImmConstOff = vr->imm_const_offset_vec4;
+    if (vr->imm_words && vr->imm_word_count > 0) {
+        _vsImmWordCount = vr->imm_word_count;
+        _vsImmWords = [NSData dataWithBytes:vr->imm_words length:(NSUInteger)vr->imm_word_count * sizeof(uint32_t)];
+    }
+
+    const NmAirReflection *fr = &fsSh.reflection;
+    _fsInstrlen = fr->instrlen_blocks ? fr->instrlen_blocks : (uint32_t)((fsSh.ir3_byte_count + 127u) / 128u);
+    _fsFullFP = fr->full_reg_footprint;
+    _fsHalfFP = fr->half_reg_footprint;
+    _fsBranchstack = fr->branchstack;
+    _fsConstlen = fr->constlen_vec4s;
+    _fsMerged = (fr->flags & NM_AIR_REFL_MERGED_REGS) ? 1u : 0u;
+    _fsDoubleThreadsize = (fr->flags & NM_AIR_REFL_DOUBLE_THREADSIZE) ? 1u : 0u;
+    _fsIjPerspPixReg = fr->fs_ij_regid[0];
+    _fsMrt0Reg = fr->fs_mrt_regid[0] & 0xffu;
+    _fsMrt0Half = ((fr->fs_mrt_half_mask & 1u) || (fr->fs_mrt_regid[0] & 0x100u)) ? 1u : 0u;
+    _fsImmConstOff = fr->imm_const_offset_vec4;
+    if (fr->imm_words && fr->imm_word_count > 0) {
+        _fsImmWordCount = fr->imm_word_count;
+        _fsImmWords = [NSData dataWithBytes:fr->imm_words length:(NSUInteger)fr->imm_word_count * sizeof(uint32_t)];
+    }
+
+    nm_air_shader_free(&vsSh);
+    nm_air_shader_free(&fsSh);
+    return self;
+}
+@end
+
 /* ----------------------------- CepheusMetalCommandBuffer ----------------------------- */
 @interface CepheusMetalBlitCommandEncoder : NSObject
 @property (nonatomic, copy) NSString *label;
@@ -317,6 +635,23 @@ static int getMetalMode(void) {
             sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize
               toTexture:(CepheusMetalTexture *)destinationTexture destinationSlice:(NSUInteger)destinationSlice
        destinationLevel:(NSUInteger)destinationLevel destinationOrigin:(MTLOrigin)destinationOrigin;
+- (void)endEncoding;
+@end
+
+@interface CepheusMetalComputeCommandEncoder : NSObject
+@property (nonatomic, copy) NSString *label;
+- (instancetype)initWithCommandBuffer:(CepheusMetalCommandBuffer *)cb;
+- (void)setComputePipelineState:(CepheusMetalComputePipelineState *)state;
+- (void)setBuffer:(CepheusMetalBuffer *)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
+- (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
+- (void)endEncoding;
+@end
+
+@interface CepheusMetalRenderCommandEncoder : NSObject
+@property (nonatomic, copy) NSString *label;
+- (instancetype)initWithCommandBuffer:(CepheusMetalCommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)desc;
+- (void)setRenderPipelineState:(CepheusMetalRenderPipelineState *)state;
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount;
 - (void)endEncoding;
 @end
 
@@ -339,6 +674,8 @@ static int getMetalMode(void) {
 @property (nonatomic, copy) NSString *label;
 - (instancetype)initWithQueue:(CepheusMetalCommandQueue *)queue;
 - (CepheusMetalBlitCommandEncoder *)blitCommandEncoder;
+- (CepheusMetalComputeCommandEncoder *)computeCommandEncoder;
+- (CepheusMetalRenderCommandEncoder *)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor;
 - (void)enqueue;
 - (void)commit;
 - (void)waitUntilScheduled;
@@ -429,6 +766,193 @@ static int getMetalMode(void) {
 }
 @end
 
+@implementation CepheusMetalComputeCommandEncoder {
+    CepheusMetalCommandBuffer *_cb;
+    CepheusMetalComputePipelineState *_pso;
+    CepheusMetalBuffer *_buffers[32];
+    NSUInteger _offsets[32];
+    BOOL _ended;
+}
+- (instancetype)initWithCommandBuffer:(CepheusMetalCommandBuffer *)cb {
+    self = [super init];
+    if (!self) return nil;
+    _cb = cb;
+    return self;
+}
+- (void)setComputePipelineState:(CepheusMetalComputePipelineState *)state {
+    if (_ended) return;
+    _pso = state;
+    [_cb keepAlive:state];
+}
+- (void)setBuffer:(CepheusMetalBuffer *)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (_ended || index >= 32) return;
+    _buffers[index] = buffer;
+    _offsets[index] = offset;
+    if (buffer) [_cb keepAlive:buffer];
+}
+- (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    if (_ended || !_pso || !_pso->_shaderBO) return;
+    /* 32 slots * 64 bytes = 2048 bytes (allocate 16 KiB BO for page/GPU VA alignment) */
+    CepheusMetalBuffer *descBO = [[CepheusMetalBuffer alloc] initWithDevice:_cb.device length:16384 options:MTLResourceStorageModeShared];
+    if (!descBO || !descBO.contents) return;
+    [_cb keepAlive:descBO];
+    uint32_t *table = (uint32_t *)descBO.contents;
+    memset(table, 0, 32u * 64u);
+    for (uint32_t idx = 0; idx < 32u; ++idx) {
+        CepheusMetalBuffer *b = _buffers[idx];
+        if (!b) continue;
+        uint32_t slot = _pso->_bufSlotMap[idx];
+        if (slot >= 32u) continue;
+        uint64_t off = _offsets[idx];
+        uint64_t avail = (b.alignedSize > off) ? (b.alignedSize - off) : 0;
+        if (avail > 0) {
+            a640_pack_ssbo_desc(b.gpuAddress + off, avail, table + slot * 16u);
+        }
+    }
+
+    struct a640_compute_params cp = {};
+    cp.shader_gpu_va = _pso->_shaderBO.gpuAddress;
+    cp.instrlen_blocks = _pso->_instrlenBlocks;
+    cp.full_reg_fp = _pso->_fullRegFP;
+    cp.half_reg_fp = _pso->_halfRegFP;
+    cp.branchstack = _pso->_branchstack;
+    cp.constlen_vec4s = _pso->_constlenVec4s;
+    cp.wgid_constid = _pso->_wgidConstID;
+    cp.local_id_regid = _pso->_localIdRegID;
+    cp.merged_regs = _pso->_mergedRegs;
+    cp.double_threadsize = _pso->_doubleThreadsize;
+    cp.desc_table_gpu_va = descBO.gpuAddress;
+    cp.imm_words = _pso->_immWordsData ? (const uint32_t *)_pso->_immWordsData.bytes : NULL;
+    cp.imm_word_count = _pso->_immWordCount;
+    cp.imm_const_off_vec4 = _pso->_immConstOffVec4;
+    cp.local_size[0] = threadsPerThreadgroup.width ? (uint32_t)threadsPerThreadgroup.width : _pso->_localSize[0];
+    cp.local_size[1] = threadsPerThreadgroup.height ? (uint32_t)threadsPerThreadgroup.height : _pso->_localSize[1];
+    cp.local_size[2] = threadsPerThreadgroup.depth ? (uint32_t)threadsPerThreadgroup.depth : _pso->_localSize[2];
+    cp.num_groups[0] = threadgroupsPerGrid.width ? (uint32_t)threadgroupsPerGrid.width : 1u;
+    cp.num_groups[1] = threadgroupsPerGrid.height ? (uint32_t)threadgroupsPerGrid.height : 1u;
+    cp.num_groups[2] = threadgroupsPerGrid.depth ? (uint32_t)threadgroupsPerGrid.depth : 1u;
+    cp.ts_gpu_va = _cb->_ibBO.gpuAddress + CEPHEUS_IB_TS_OFFSET;
+    cp.ts_val = 0x54454d43u;
+
+    uint32_t rem = 0;
+    uint32_t *p = [_cb ibWritePtr:&rem];
+    uint32_t dw = a640_emit_compute_dispatch(p, rem, &cp);
+    [_cb ibAdvance:dw];
+}
+- (void)endEncoding {
+    _ended = YES;
+}
+@end
+
+@implementation CepheusMetalRenderCommandEncoder {
+    CepheusMetalCommandBuffer *_cb;
+    CepheusMetalTexture *_rt0;
+    CepheusMetalRenderPipelineState *_pso;
+    BOOL _ended;
+}
+- (instancetype)initWithCommandBuffer:(CepheusMetalCommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)desc {
+    self = [super init];
+    if (!self || !cb || !desc) return nil;
+    _cb = cb;
+    MTLRenderPassColorAttachmentDescriptor *att0 = desc.colorAttachments[0];
+    _rt0 = (CepheusMetalTexture *)att0.texture;
+    if (_rt0) {
+        [_cb keepAlive:_rt0];
+        if (att0.loadAction == MTLLoadActionClear) {
+            uint32_t rem = 0;
+            uint32_t *p = [_cb ibWritePtr:&rem];
+            if (rem >= 48u) {
+                auto clampU8 = [](double v) -> uint8_t {
+                    if (v <= 0.0) return 0u;
+                    if (v >= 1.0) return 255u;
+                    return (uint8_t)(v * 255.0 + 0.5);
+                };
+                MTLClearColor cc = att0.clearColor;
+                uint64_t tsVA = _cb->_ibBO.gpuAddress + CEPHEUS_IB_TS_OFFSET;
+                uint32_t dw = a640_emit_2d_solid_fill(
+                    p, _rt0.gpuAddress, (uint32_t)_rt0.width, (uint32_t)_rt0.height, _rt0.bytesPerRow,
+                    clampU8(cc.blue), clampU8(cc.green), clampU8(cc.red), clampU8(cc.alpha),
+                    tsVA, 0x52454e44u);
+                [_cb ibAdvance:dw];
+            }
+        }
+    }
+    return self;
+}
+- (void)setRenderPipelineState:(CepheusMetalRenderPipelineState *)state {
+    if (_ended) return;
+    _pso = state;
+    if (state) [_cb keepAlive:state];
+}
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount {
+    if (_ended || !_pso || !_rt0 || primitiveType != MTLPrimitiveTypeTriangle || vertexCount == 0) return;
+    struct a640_draw_params dp = {};
+    dp.dst_gpu_va = _rt0.gpuAddress;
+    dp.width = (uint32_t)_rt0.width;
+    dp.height = (uint32_t)_rt0.height;
+    dp.bytes_per_row = _rt0.bytesPerRow;
+    dp.color_swap = (_rt0.pixelFormat == MTLPixelFormatBGRA8Unorm || _rt0.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB) ? 1u : 0u;
+
+    dp.vs_gpu_va = _pso->_vsBO.gpuAddress;
+    dp.vs_instrlen = _pso->_vsInstrlen;
+    dp.vs_full_fp = _pso->_vsFullFP;
+    dp.vs_half_fp = _pso->_vsHalfFP;
+    dp.vs_branchstack = _pso->_vsBranchstack;
+    dp.vs_constlen_vec4s = _pso->_vsConstlen;
+    dp.vs_merged_regs = _pso->_vsMerged;
+    dp.vs_vtx_id_regid = _pso->_vsVtxIdReg;
+    dp.vs_inst_id_regid = _pso->_vsInstIdReg;
+    dp.vs_imm_words = _pso->_vsImmWords ? (const uint32_t *)_pso->_vsImmWords.bytes : NULL;
+    dp.vs_imm_word_count = _pso->_vsImmWordCount;
+    dp.vs_imm_const_off_vec4 = _pso->_vsImmConstOff;
+
+    dp.fs_gpu_va = _pso->_fsBO.gpuAddress;
+    dp.fs_instrlen = _pso->_fsInstrlen;
+    dp.fs_full_fp = _pso->_fsFullFP;
+    dp.fs_half_fp = _pso->_fsHalfFP;
+    dp.fs_branchstack = _pso->_fsBranchstack;
+    dp.fs_constlen_vec4s = _pso->_fsConstlen;
+    dp.fs_merged_regs = _pso->_fsMerged;
+    dp.fs_double_threadsize = _pso->_fsDoubleThreadsize;
+    dp.fs_ij_persp_pix_regid = _pso->_fsIjPerspPixReg;
+    dp.fs_mrt0_regid = _pso->_fsMrt0Reg;
+    dp.fs_mrt0_half = _pso->_fsMrt0Half;
+    dp.fs_imm_words = _pso->_fsImmWords ? (const uint32_t *)_pso->_fsImmWords.bytes : NULL;
+    dp.fs_imm_word_count = _pso->_fsImmWordCount;
+    dp.fs_imm_const_off_vec4 = _pso->_fsImmConstOff;
+
+    const NmAirVsFsLinkage *lnk = &_pso->_link;
+    dp.stride_in_vpc = lnk->stride_in_vpc;
+    dp.num_nonpos_var = lnk->num_nonpos_var;
+    dp.pos_loc = lnk->pos_loc;
+    dp.psize_loc = lnk->psize_loc;
+    dp.primid_loc = lnk->primid_loc;
+    dp.viewid_loc = lnk->viewid_loc;
+    dp.vs_out_count = lnk->vs_out_count;
+    dp.sp_out_reg_count = lnk->sp_out_reg_count;
+    dp.sp_vpc_dst_count = lnk->sp_vpc_dst_count;
+    memcpy(dp.vs_out_reg, lnk->vs_out_reg, sizeof(dp.vs_out_reg));
+    memcpy(dp.vs_vpc_dst, lnk->vs_vpc_dst, sizeof(dp.vs_vpc_dst));
+    memcpy(dp.vpc_interp_mode, lnk->vpc_interp_mode, sizeof(dp.vpc_interp_mode));
+    memcpy(dp.vpc_ps_repl_mode, lnk->vpc_ps_repl_mode, sizeof(dp.vpc_ps_repl_mode));
+    memcpy(dp.varmask, lnk->varmask, sizeof(dp.varmask));
+
+    dp.first_vertex = (uint32_t)vertexStart;
+    dp.vertex_count = (uint32_t)vertexCount;
+    dp.instance_count = 1u;
+    dp.ts_gpu_va = _cb->_ibBO.gpuAddress + CEPHEUS_IB_TS_OFFSET;
+    dp.ts_val = 0x33445447u;
+
+    uint32_t rem = 0;
+    uint32_t *p = [_cb ibWritePtr:&rem];
+    uint32_t dw = a640_emit_3d_draw_simple(p, rem, &dp);
+    [_cb ibAdvance:dw];
+}
+- (void)endEncoding {
+    _ended = YES;
+}
+@end
+
 @implementation CepheusMetalCommandBuffer
 - (instancetype)initWithQueue:(CepheusMetalCommandQueue *)queue {
     self = [super init];
@@ -456,6 +980,12 @@ static int getMetalMode(void) {
 }
 - (CepheusMetalBlitCommandEncoder *)blitCommandEncoder {
     return [[CepheusMetalBlitCommandEncoder alloc] initWithCommandBuffer:self];
+}
+- (CepheusMetalComputeCommandEncoder *)computeCommandEncoder {
+    return [[CepheusMetalComputeCommandEncoder alloc] initWithCommandBuffer:self];
+}
+- (CepheusMetalRenderCommandEncoder *)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor {
+    return [[CepheusMetalRenderCommandEncoder alloc] initWithCommandBuffer:self descriptor:renderPassDescriptor];
 }
 - (void)enqueue {
     if (_status == MTLCommandBufferStatusNotEnqueued) {
@@ -798,7 +1328,160 @@ static void runStage3Acceptance(CepheusMetalDevice *dev) {
         if (ok) passed++;
     }
 
-    [dev klogf:"=== STAGE 3 METAL ACCEPTANCE: %d/5 PASS ===", passed];
+    /* ---- Test F: Native Apple AIR -> Mesa NIR -> Adreno 640 IR3 Compute ---- */
+    {
+        bool ok = false;
+        NSString *mtlbPath = @"/Developer/test-shaders.metallib";
+        NSData *mtlbData = [NSData dataWithContentsOfFile:mtlbPath];
+        if (!mtlbData) {
+            [dev klogf:"Test F (AIR->IR3 compute): FAIL missing %s", mtlbPath.UTF8String];
+        } else if (!dev->_airCompiler) {
+            [dev klogf:"Test F (AIR->IR3 compute): FAIL no _airCompiler"];
+        } else {
+            NSError *err = nil;
+            CepheusMetalLibrary *lib = [dev newLibraryWithNSData:mtlbData error:&err];
+            CepheusMetalFunction *fn = lib ? [lib newFunctionWithName:@"cepheus_compute_scale"] : nil;
+            CepheusMetalComputePipelineState *pso = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+            if (!pso) {
+                [dev klogf:"Test F (AIR->IR3 compute): FAIL compile err=%s",
+                 err ? err.localizedDescription.UTF8String : "null"];
+            } else {
+                const uint32_t N = 1024u;
+                const NSUInteger bytes = N * sizeof(uint32_t);
+                CepheusMetalBuffer *inBuf = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+                CepheusMetalBuffer *outBuf = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+                CepheusMetalCommandQueue *q = [dev newCommandQueue];
+                CepheusMetalCommandBuffer *cb = [q commandBuffer];
+                CepheusMetalComputeCommandEncoder *enc = [cb computeCommandEncoder];
+                if (inBuf && outBuf && q && cb && enc) {
+                    uint32_t *ip = (uint32_t *)inBuf.contents;
+                    uint32_t *op = (uint32_t *)outBuf.contents;
+                    for (uint32_t i = 0; i < N; ++i) {
+                        ip[i] = i + 1u;
+                        op[i] = 0u;
+                    }
+                    uint64_t t0 = nowMicros();
+                    [enc setComputePipelineState:pso];
+                    [enc setBuffer:inBuf offset:0 atIndex:0];
+                    [enc setBuffer:outBuf offset:0 atIndex:1];
+                    [enc dispatchThreadgroups:MTLSizeMake(N / 64u, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    uint64_t dt = nowMicros() - t0;
+
+                    uint32_t good = 0, badIdx = 0, badVal = 0, badWant = 0;
+                    for (uint32_t i = 0; i < N; ++i) {
+                        uint32_t want = (i + 1u) * 3u + 7u;
+                        if (op[i] == want) good++;
+                        else if (good == i) { badIdx = i; badVal = op[i]; badWant = want; }
+                    }
+                    volatile uint32_t *tsPtr = (volatile uint32_t *)((uint8_t *)cb->_ibBO.contents + CEPHEUS_IB_TS_OFFSET);
+                    ok = (cb.status == MTLCommandBufferStatusCompleted && good == N);
+                    [dev klogf:"Test F (AIR->IR3 compute): %s st=%u fence=%u ok=%u/%u bad[%u]=0x%x want=0x%x ts=0x%08x compile=%lluus dispatch=%lluus",
+                     ok ? "PASS" : "FAIL", cb.lastStatus, cb.lastFence, good, N,
+                     badIdx, badVal, badWant, *tsPtr,
+                     (unsigned long long)pso.compileMicros, (unsigned long long)dt];
+                } else {
+                    [dev klogf:"Test F (AIR->IR3 compute): FAIL setup"];
+                }
+            }
+        }
+        if (ok) passed++;
+    }
+
+    /* ---- Test G: Native Apple AIR -> Mesa NIR -> Adreno 640 IR3 3D Triangle Render ---- */
+    {
+        bool ok = false;
+        NSString *mtlbPath = @"/Developer/test-shaders.metallib";
+        NSData *mtlbData = [NSData dataWithContentsOfFile:mtlbPath];
+        if (!mtlbData || !dev->_airCompiler) {
+            [dev klogf:"Test G (AIR->IR3 3D tri): FAIL missing metallib or compiler"];
+        } else {
+            NSError *err = nil;
+            CepheusMetalLibrary *lib = [dev newLibraryWithNSData:mtlbData error:&err];
+            CepheusMetalFunction *vsFn = lib ? [lib newFunctionWithName:@"cepheus_tri_vs"] : nil;
+            CepheusMetalFunction *fsFn = lib ? [lib newFunctionWithName:@"cepheus_tri_fs"] : nil;
+            MTLRenderPipelineDescriptor *rpd = [MTLRenderPipelineDescriptor new];
+            rpd.vertexFunction = (id<MTLFunction>)vsFn;
+            rpd.fragmentFunction = (id<MTLFunction>)fsFn;
+            rpd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            CepheusMetalRenderPipelineState *pso = (vsFn && fsFn) ? [dev newRenderPipelineStateWithDescriptor:rpd error:&err] : nil;
+            if (!pso) {
+                [dev klogf:"Test G (AIR->IR3 3D tri): FAIL compile err=%s",
+                 err ? err.localizedDescription.UTF8String : "null"];
+            } else {
+                const uint32_t W = 256, H = 256, BPR = 1024;
+                NSDictionary *props = @{
+                    (__bridge NSString *)kIOSurfaceWidth: @(W),
+                    (__bridge NSString *)kIOSurfaceHeight: @(H),
+                    (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+                    (__bridge NSString *)kIOSurfaceBytesPerRow: @(BPR),
+                    (__bridge NSString *)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
+                };
+                IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+                CepheusMetalTexture *rt = surf ? [dev newTextureWithDescriptor:td iosurface:surf plane:0] : nil;
+                CepheusMetalCommandQueue *q = [dev newCommandQueue];
+                CepheusMetalCommandBuffer *cb = [q commandBuffer];
+                if (surf && rt && q && cb) {
+                    IOSurfaceLock(surf, 0, NULL);
+                    memset(IOSurfaceGetBaseAddress(surf), 0x00, (size_t)BPR * H);
+                    IOSurfaceUnlock(surf, 0, NULL);
+
+                    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                    pass.colorAttachments[0].texture = (id<MTLTexture>)rt;
+                    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    pass.colorAttachments[0].clearColor = MTLClearColorMake(0.05, 0.1, 0.2, 1.0);
+
+                    uint64_t t0 = nowMicros();
+                    CepheusMetalRenderCommandEncoder *enc = [cb renderCommandEncoderWithDescriptor:pass];
+                    [enc setRenderPipelineState:pso];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    uint64_t dt = nowMicros() - t0;
+
+                    IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
+                    const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(surf);
+                    uint32_t actualBPR = (uint32_t)IOSurfaceGetBytesPerRow(surf);
+                    const uint32_t clearPx = 0xff0d1a33u; /* R=13 G=26 B=51 A=255 in BGRA8 LE */
+                    uint32_t corner = *(const uint32_t *)(base + 4u * actualBPR + 4u * 4u);
+                    uint32_t center = *(const uint32_t *)(base + 128u * actualBPR + 128u * 4u);
+                    uint32_t triPx = 0;
+                    for (uint32_t y = 0; y < H; ++y) {
+                        const uint32_t *row = (const uint32_t *)(base + (size_t)y * actualBPR);
+                        for (uint32_t x = 0; x < W; ++x) {
+                            if (row[x] != clearPx && row[x] != 0u) triPx++;
+                        }
+                    }
+                    IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+
+                    uint32_t cA = (center >> 24) & 0xffu;
+                    uint32_t cR = (center >> 16) & 0xffu;
+                    uint32_t cG = (center >> 8) & 0xffu;
+                    uint32_t cB = center & 0xffu;
+                    volatile uint32_t *tsPtr = (volatile uint32_t *)((uint8_t *)cb->_ibBO.contents + CEPHEUS_IB_TS_OFFSET);
+                    BOOL centerOK = (cA == 255u && cR >= 80u && cR <= 125u && cG >= 105u && cG <= 150u && cB >= 130u && cB <= 180u);
+                    ok = (cb.status == MTLCommandBufferStatusCompleted &&
+                          corner == clearPx && centerOK && triPx > 10000u);
+                    [dev klogf:"Test G (AIR->IR3 3D tri): %s st=%u fence=%u corner=0x%08x center=0x%08x triPx=%u ts=0x%08x compile=%lluus draw=%lluus",
+                     ok ? "PASS" : "FAIL", cb.lastStatus, cb.lastFence,
+                     corner, center, triPx, *tsPtr,
+                     (unsigned long long)pso.compileMicros, (unsigned long long)dt];
+                } else {
+                    [dev klogf:"Test G (AIR->IR3 3D tri): FAIL setup"];
+                }
+                if (surf) CFRelease(surf);
+            }
+        }
+        if (ok) passed++;
+    }
+
+    [dev klogf:"=== STAGE 4B METAL ACCEPTANCE: %d/7 PASS ===", passed];
 }
 
 /* ----------------------------- CepheusMetalDevice ----------------------------- */
@@ -819,6 +1502,10 @@ static void runStage3Acceptance(CepheusMetalDevice *dev) {
     kr = _ik.callStruct(_conn, kCepheusGpuGetInfo, NULL, 0, &_info, &infoLen);
     _ready = (kr == KERN_SUCCESS && _info.gpu_ready != 0);
     _registryID = 0x6040001000000000ULL | _info.asid;
+
+    NmAirStatus cst = nm_air_compiler_create(NM_AIR_CHIP_ADRENO_640, &_airCompiler);
+    [self klogf:"air_compiler create status=%d has_mesa=%d",
+     cst, _airCompiler ? nm_air_compiler_has_mesa_backend(_airCompiler) : 0];
 
     static int s_tested = 0;
     if (_ready && __sync_bool_compare_and_swap(&s_tested, 0, 1)) {
@@ -841,6 +1528,10 @@ static void runStage3Acceptance(CepheusMetalDevice *dev) {
 }
 
 - (void)dealloc {
+    if (_airCompiler) {
+        nm_air_compiler_destroy(_airCompiler);
+        _airCompiler = NULL;
+    }
     [self closeConnection];
 }
 
@@ -951,6 +1642,26 @@ static void runStage3Acceptance(CepheusMetalDevice *dev) {
 }
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane {
     return [[CepheusMetalTexture alloc] initWithDevice:self descriptor:descriptor iosurface:iosurface plane:plane];
+}
+- (id)newLibraryWithNSData:(NSData *)data error:(NSError **)error {
+    return [[CepheusMetalLibrary alloc] initWithDevice:self data:data error:error];
+}
+- (id)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
+    if (!data) {
+        if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:NM_AIR_ERR_INVALID_MTLB userInfo:nil];
+        return nil;
+    }
+    const void *buf = NULL;
+    size_t sz = 0;
+    dispatch_data_t contig = dispatch_data_create_map(data, &buf, &sz);
+    NSData *ns = (contig && buf && sz) ? [NSData dataWithBytes:buf length:sz] : nil;
+    return [self newLibraryWithNSData:ns error:error];
+}
+- (id)newComputePipelineStateWithFunction:(CepheusMetalFunction *)computeFunction error:(NSError **)error {
+    return [[CepheusMetalComputePipelineState alloc] initWithDevice:self function:computeFunction localSizeOverride:NULL error:error];
+}
+- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error {
+    return [[CepheusMetalRenderPipelineState alloc] initWithDevice:self descriptor:descriptor error:error];
 }
 
 @end
