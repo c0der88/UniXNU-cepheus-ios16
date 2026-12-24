@@ -80,6 +80,7 @@ if [[ "$MODE" == "full" ]]; then
      "${ROOT}/xnu/cepheus_soc.h" "${ROOT}/xnu/cepheus_cpu_policy.h" \
      "${ROOT}/xnu/0086-xcode27-iig-kernelcontent.patch" \
      "${ROOT}/xnu/0087-stage-cepheus-gpu.sh" "${ROOT}/xnu/0087-cepheus-gpu.patch" \
+     "${ROOT}/xnu/0088-sweet-usb-reset-recovery.patch" \
      "${ROOT}/xnu/cepheus_gpu.c" "${ROOT}/xnu/cepheus_gpu_vm.c" \
      "${ROOT}/xnu/cepheus_gpu_vm.h" "${ROOT}/xnu/cepheus_gpu_abi.h" \
      "${ROOT}/xnu/SweetMetal.cpp" \

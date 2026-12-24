@@ -21,11 +21,16 @@
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <map>
+#include <vector>
 #include "cepheus_gpu_abi.h"
 #include "CepheusA640PM4.h"
 #include "air_to_nir_cabi.h"
@@ -93,18 +98,26 @@ static int getMetalMode(void) {
 @class CepheusMetalRenderPipelineState;
 @class CepheusMetalRenderCommandEncoder;
 
-@interface CepheusMetalDevice : _MTLDevice {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wprotocol"
+#pragma clang diagnostic ignored "-Wobjc-protocol-property-synthesis"
+#pragma clang diagnostic ignored "-Wproperty-attribute-mismatch"
+#pragma clang diagnostic ignored "-Wmismatched-parameter-types"
+
+@interface CepheusMetalDevice : _MTLDevice <MTLDevice> {
 @public
     struct CepheusIOKit _ik;
     io_connect_t _conn;
     struct cepheus_gpu_info _info;
     BOOL _ready;
     BOOL _connClosed;
+    BOOL _liveMode;
     uint64_t _registryID;
     NmAirCompiler *_airCompiler;
 }
 - (instancetype)initWithAcceleratorPort:(unsigned)port;
 - (void)klogf:(const char *)fmt, ... __attribute__((format(printf, 1, 2)));
+- (void)logUnimp:(Class)cls sel:(SEL)sel;
 - (BOOL)allocBO:(NSUInteger)size handle:(uint32_t *)outHandle gpuVA:(uint64_t *)outVA alignedSize:(uint64_t *)outAligned;
 - (BOOL)mapBO:(uint32_t)handle cpuVA:(void **)outCPU size:(uint64_t *)outSize;
 - (void)unmapAndFreeBO:(uint32_t)handle cpuVA:(void *)cpuVA;
@@ -133,8 +146,119 @@ static int getMetalMode(void) {
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error;
 @end
 
+/* --------------- Lightweight State/Sync Stubs + Safe Forwarding --------------- */
+static void cepheusLogUnimpOnce(CepheusMetalDevice *dev, Class cls, SEL sel) {
+    if (!dev || !sel) return;
+    static NSMutableSet<NSString *> *s_seen;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ s_seen = [NSMutableSet set]; });
+    NSString *key = [NSString stringWithFormat:@"%s -%s", class_getName(cls), sel_getName(sel)];
+    @synchronized(s_seen) {
+        if (s_seen.count >= 160 || [s_seen containsObject:key]) return;
+        [s_seen addObject:key];
+    }
+    [dev klogf:"UNIMP %s", key.UTF8String];
+}
+
+static NSMethodSignature *cepheusFallbackSig(SEL sel) {
+    const char *name = sel_getName(sel);
+    size_t colons = 0;
+    for (const char *p = name; *p; ++p) if (*p == ':') colons++;
+    char enc[64];
+    size_t n = 0;
+    enc[n++] = 'q'; /* 64-bit integer/ptr zero return */
+    enc[n++] = '@';
+    enc[n++] = ':';
+    for (size_t i = 0; i < colons && n < sizeof(enc) - 1; ++i) enc[n++] = '@';
+    enc[n] = '\0';
+    return [NSMethodSignature signatureWithObjCTypes:enc];
+}
+
+#define CEPHEUS_SAFE_FORWARD(DEV_EXPR) \
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector { \
+    NSMethodSignature *sig = [super methodSignatureForSelector:aSelector]; \
+    return sig ?: cepheusFallbackSig(aSelector); \
+} \
+- (void)forwardInvocation:(NSInvocation *)anInvocation { \
+    CepheusMetalDevice *_fd = (DEV_EXPR); \
+    if (_fd && _fd->_liveMode) cepheusLogUnimpOnce(_fd, [self class], anInvocation.selector); \
+    uint64_t zero = 0; \
+    if (anInvocation.methodSignature.methodReturnLength > 0 && \
+        anInvocation.methodSignature.methodReturnLength <= sizeof(zero)) { \
+        [anInvocation setReturnValue:&zero]; \
+    } \
+}
+
+@interface CepheusMetalSamplerState : NSObject <MTLSamplerState>
+@property (nonatomic, readonly, strong) CepheusMetalDevice *device;
+@property (nonatomic, readonly, copy) NSString *label;
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device descriptor:(MTLSamplerDescriptor *)desc;
+@end
+@implementation CepheusMetalSamplerState
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device descriptor:(MTLSamplerDescriptor *)desc {
+    self = [super init];
+    if (!self) return nil;
+    _device = device;
+    _label = [desc.label copy];
+    return self;
+}
+CEPHEUS_SAFE_FORWARD(_device)
+@end
+
+@interface CepheusMetalDepthStencilState : NSObject <MTLDepthStencilState>
+@property (nonatomic, readonly, strong) CepheusMetalDevice *device;
+@property (nonatomic, readonly, copy) NSString *label;
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device descriptor:(MTLDepthStencilDescriptor *)desc;
+@end
+@implementation CepheusMetalDepthStencilState
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device descriptor:(MTLDepthStencilDescriptor *)desc {
+    self = [super init];
+    if (!self) return nil;
+    _device = device;
+    _label = [desc.label copy];
+    return self;
+}
+CEPHEUS_SAFE_FORWARD(_device)
+@end
+
+@interface CepheusMetalFence : NSObject <MTLFence>
+@property (nonatomic, readonly, strong) CepheusMetalDevice *device;
+@property (nonatomic, copy) NSString *label;
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device;
+@end
+@implementation CepheusMetalFence
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device {
+    self = [super init];
+    if (!self) return nil;
+    _device = device;
+    return self;
+}
+CEPHEUS_SAFE_FORWARD(_device)
+@end
+
+@interface CepheusMetalEvent : NSObject <MTLEvent>
+@property (nonatomic, readonly, strong) CepheusMetalDevice *device;
+@property (nonatomic, copy) NSString *label;
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device;
+@end
+@implementation CepheusMetalEvent
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device {
+    self = [super init];
+    if (!self) return nil;
+    _device = device;
+    return self;
+}
+CEPHEUS_SAFE_FORWARD(_device)
+@end
+
+@interface CepheusMetalSharedEvent : CepheusMetalEvent <MTLSharedEvent>
+@property (nonatomic) uint64_t signaledValue;
+@end
+@implementation CepheusMetalSharedEvent
+@end
+
 /* ----------------------------- CepheusMetalBuffer ----------------------------- */
-@interface CepheusMetalBuffer : NSObject
+@interface CepheusMetalBuffer : NSObject <MTLBuffer>
 @property (nonatomic, readonly, strong) CepheusMetalDevice *device;
 @property (nonatomic, readonly) NSUInteger length;
 @property (nonatomic, readonly) uint64_t alignedSize;
@@ -183,10 +307,11 @@ static int getMetalMode(void) {
         _contents = NULL;
     }
 }
+CEPHEUS_SAFE_FORWARD(_device)
 @end
 
 /* ----------------------------- CepheusMetalTexture ----------------------------- */
-@interface CepheusMetalTexture : NSObject
+@interface CepheusMetalTexture : NSObject <MTLTexture>
 @property (nonatomic, readonly, strong) CepheusMetalDevice *device;
 @property (nonatomic, readonly) MTLTextureType textureType;
 @property (nonatomic, readonly) MTLPixelFormat pixelFormat;
@@ -212,6 +337,65 @@ static int getMetalMode(void) {
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bpr fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level;
 @end
 
+static NSUInteger cepheusBytesPerPixel(MTLPixelFormat fmt) {
+    switch ((NSUInteger)fmt) {
+        case 1: case 10: case 11: case 12: case 13: case 14: return 1;
+        case 20: case 22: case 23: case 24: case 25:
+        case 30: case 31: case 32: case 33: case 34:
+        case 40: case 41: case 42: case 43: return 2;
+        case 110: case 111: case 112: case 113: case 114: case 115:
+        case 554: case 555: return 8;
+        case 123: case 124: case 125: return 16;
+        default: return 4;
+    }
+}
+
+static BOOL cepheusMapMtlFcType(MTLDataType dt, uint32_t *outType, uint32_t *outSize) {
+    uint32_t base = 0, comps = 1, esz = 0;
+    switch (dt) {
+        case MTLDataTypeBool:   base = NM_AIR_FC_BOOL;   esz = 1; break;
+        case MTLDataTypeBool2:  base = NM_AIR_FC_BOOL;   esz = 1; comps = 2; break;
+        case MTLDataTypeBool3:  base = NM_AIR_FC_BOOL;   esz = 1; comps = 3; break;
+        case MTLDataTypeBool4:  base = NM_AIR_FC_BOOL;   esz = 1; comps = 4; break;
+        case MTLDataTypeChar:   base = NM_AIR_FC_INT8;   esz = 1; break;
+        case MTLDataTypeChar2:  base = NM_AIR_FC_INT8;   esz = 1; comps = 2; break;
+        case MTLDataTypeChar3:  base = NM_AIR_FC_INT8;   esz = 1; comps = 3; break;
+        case MTLDataTypeChar4:  base = NM_AIR_FC_INT8;   esz = 1; comps = 4; break;
+        case MTLDataTypeUChar:  base = NM_AIR_FC_UINT8;  esz = 1; break;
+        case MTLDataTypeUChar2: base = NM_AIR_FC_UINT8;  esz = 1; comps = 2; break;
+        case MTLDataTypeUChar3: base = NM_AIR_FC_UINT8;  esz = 1; comps = 3; break;
+        case MTLDataTypeUChar4: base = NM_AIR_FC_UINT8;  esz = 1; comps = 4; break;
+        case MTLDataTypeShort:  base = NM_AIR_FC_INT16;  esz = 2; break;
+        case MTLDataTypeShort2: base = NM_AIR_FC_INT16;  esz = 2; comps = 2; break;
+        case MTLDataTypeShort3: base = NM_AIR_FC_INT16;  esz = 2; comps = 3; break;
+        case MTLDataTypeShort4: base = NM_AIR_FC_INT16;  esz = 2; comps = 4; break;
+        case MTLDataTypeUShort: base = NM_AIR_FC_UINT16; esz = 2; break;
+        case MTLDataTypeUShort2:base = NM_AIR_FC_UINT16; esz = 2; comps = 2; break;
+        case MTLDataTypeUShort3:base = NM_AIR_FC_UINT16; esz = 2; comps = 3; break;
+        case MTLDataTypeUShort4:base = NM_AIR_FC_UINT16; esz = 2; comps = 4; break;
+        case MTLDataTypeInt:    base = NM_AIR_FC_INT32;  esz = 4; break;
+        case MTLDataTypeInt2:   base = NM_AIR_FC_INT32;  esz = 4; comps = 2; break;
+        case MTLDataTypeInt3:   base = NM_AIR_FC_INT32;  esz = 4; comps = 3; break;
+        case MTLDataTypeInt4:   base = NM_AIR_FC_INT32;  esz = 4; comps = 4; break;
+        case MTLDataTypeUInt:   base = NM_AIR_FC_UINT32; esz = 4; break;
+        case MTLDataTypeUInt2:  base = NM_AIR_FC_UINT32; esz = 4; comps = 2; break;
+        case MTLDataTypeUInt3:  base = NM_AIR_FC_UINT32; esz = 4; comps = 3; break;
+        case MTLDataTypeUInt4:  base = NM_AIR_FC_UINT32; esz = 4; comps = 4; break;
+        case MTLDataTypeFloat:  base = NM_AIR_FC_FLOAT;  esz = 4; break;
+        case MTLDataTypeFloat2: base = NM_AIR_FC_FLOAT;  esz = 4; comps = 2; break;
+        case MTLDataTypeFloat3: base = NM_AIR_FC_FLOAT;  esz = 4; comps = 3; break;
+        case MTLDataTypeFloat4: base = NM_AIR_FC_FLOAT;  esz = 4; comps = 4; break;
+        case MTLDataTypeHalf:   base = NM_AIR_FC_HALF;   esz = 2; break;
+        case MTLDataTypeHalf2:  base = NM_AIR_FC_HALF;   esz = 2; comps = 2; break;
+        case MTLDataTypeHalf3:  base = NM_AIR_FC_HALF;   esz = 2; comps = 3; break;
+        case MTLDataTypeHalf4:  base = NM_AIR_FC_HALF;   esz = 2; comps = 4; break;
+        default: return NO;
+    }
+    *outType = NM_AIR_FC_MAKE_TYPE(base, comps);
+    *outSize = esz * comps;
+    return YES;
+}
+
 @implementation CepheusMetalTexture
 - (instancetype)initWithDevice:(CepheusMetalDevice *)device descriptor:(MTLTextureDescriptor *)desc {
     self = [super init];
@@ -227,8 +411,9 @@ static int getMetalMode(void) {
     _sampleCount = desc.sampleCount;
     _usage = desc.usage;
     _storageMode = desc.storageMode;
-    _bytesPerRow = (uint32_t)(((_width * 4u) + 63u) & ~63u);
-    uint64_t need = (uint64_t)_bytesPerRow * (uint64_t)_height;
+    NSUInteger bpp = cepheusBytesPerPixel(_pixelFormat);
+    _bytesPerRow = (uint32_t)(((_width * bpp) + 63u) & ~63u);
+    uint64_t need = (uint64_t)_bytesPerRow * (uint64_t)(_height ? _height : 1u) * (uint64_t)(_depth ? _depth : 1u);
     if (need == 0) need = 16384;
     if (![device allocBO:need handle:&_boHandle gpuVA:&_gpuAddress alignedSize:&_alignedSize]) {
         return nil;
@@ -273,11 +458,14 @@ static int getMetalMode(void) {
     } else {
         dst = (uint8_t *)_cpuBase;
     }
-    if (dst && bytes) {
+    if (dst && bytes && _bytesPerRow > 0) {
+        NSUInteger bpp = cepheusBytesPerPixel(_pixelFormat);
+        size_t maxBytes = _alignedSize ? (size_t)_alignedSize : (size_t)_bytesPerRow * (_height ? _height : 1u);
         for (NSUInteger y = 0; y < region.size.height; ++y) {
-            memcpy(dst + (region.origin.y + y) * _bytesPerRow + region.origin.x * 4,
-                   (const uint8_t *)bytes + y * bpr,
-                   region.size.width * 4);
+            size_t dstOff = (region.origin.y + y) * _bytesPerRow + region.origin.x * bpp;
+            size_t rowBytes = region.size.width * bpp;
+            if (dstOff + rowBytes > maxBytes) break;
+            memcpy(dst + dstOff, (const uint8_t *)bytes + y * bpr, rowBytes);
         }
     }
     if (_iosurface) IOSurfaceUnlock(_iosurface, 0, NULL);
@@ -291,11 +479,14 @@ static int getMetalMode(void) {
     } else {
         src = (const uint8_t *)_cpuBase;
     }
-    if (src && bytes) {
+    if (src && bytes && _bytesPerRow > 0) {
+        NSUInteger bpp = cepheusBytesPerPixel(_pixelFormat);
+        size_t maxBytes = _alignedSize ? (size_t)_alignedSize : (size_t)_bytesPerRow * (_height ? _height : 1u);
         for (NSUInteger y = 0; y < region.size.height; ++y) {
-            memcpy((uint8_t *)bytes + y * bpr,
-                   src + (region.origin.y + y) * _bytesPerRow + region.origin.x * 4,
-                   region.size.width * 4);
+            size_t srcOff = (region.origin.y + y) * _bytesPerRow + region.origin.x * bpp;
+            size_t rowBytes = region.size.width * bpp;
+            if (srcOff + rowBytes > maxBytes) break;
+            memcpy((uint8_t *)bytes + y * bpr, src + srcOff, rowBytes);
         }
     }
     if (_iosurface) IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, NULL);
@@ -315,25 +506,28 @@ static int getMetalMode(void) {
         _iosurface = NULL;
     }
 }
+CEPHEUS_SAFE_FORWARD(_device)
 @end
 
 /* ----------------------- CepheusMetalLibrary / Function ----------------------- */
-@interface CepheusMetalFunction : NSObject
+@interface CepheusMetalFunction : NSObject <MTLFunction>
 @property (nonatomic, readonly, strong) CepheusMetalDevice *device;
 @property (nonatomic, readonly, strong) NSData *metallibData;
 @property (nonatomic, readonly, copy) NSString *name;
 @property (nonatomic, readonly) MTLFunctionType functionType;
+@property (nonatomic, readonly, strong) MTLFunctionConstantValues *constantValues;
 @property (nonatomic, copy) NSString *label;
-- (instancetype)initWithDevice:(CepheusMetalDevice *)device metallib:(NSData *)data name:(NSString *)name stage:(uint32_t)stage;
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device metallib:(NSData *)data name:(NSString *)name stage:(uint32_t)stage constantValues:(MTLFunctionConstantValues *)cv;
 @end
 
 @implementation CepheusMetalFunction
-- (instancetype)initWithDevice:(CepheusMetalDevice *)device metallib:(NSData *)data name:(NSString *)name stage:(uint32_t)stage {
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device metallib:(NSData *)data name:(NSString *)name stage:(uint32_t)stage constantValues:(MTLFunctionConstantValues *)cv {
     self = [super init];
     if (!self) return nil;
     _device = device;
     _metallibData = data;
     _name = [name copy];
+    _constantValues = cv ? [cv copy] : nil;
     switch (stage) {
         case NM_AIR_STAGE_VERTEX:   _functionType = MTLFunctionTypeVertex; break;
         case NM_AIR_STAGE_FRAGMENT: _functionType = MTLFunctionTypeFragment; break;
@@ -342,9 +536,77 @@ static int getMetalMode(void) {
     }
     return self;
 }
+CEPHEUS_SAFE_FORWARD(_device)
 @end
 
-@interface CepheusMetalLibrary : NSObject
+static void cepheusExtractFuncConstants(CepheusMetalFunction *fn, std::vector<NmAirFuncConstValue> &out) {
+    out.clear();
+    MTLFunctionConstantValues *cv = fn ? fn.constantValues : nil;
+    if (!cv || !fn.metallibData || !fn.name) return;
+
+    NSMutableDictionary<NSString *, NSNumber *> *nameToIdx = [NSMutableDictionary dictionary];
+    NSMutableSet<NSNumber *> *declIdx = [NSMutableSet set];
+    NmAirFuncConstInfo *fcs = NULL;
+    uint32_t fcCount = 0;
+    if (nm_air_metallib_list_function_constants((const uint8_t *)fn.metallibData.bytes,
+                                                fn.metallibData.length,
+                                                fn.name.UTF8String, &fcs, &fcCount) == NM_AIR_OK && fcs) {
+        for (uint32_t i = 0; i < fcCount; ++i) {
+            [declIdx addObject:@(fcs[i].index)];
+            if (fcs[i].name[0]) {
+                NSString *nm = [NSString stringWithUTF8String:fcs[i].name];
+                if (nm) nameToIdx[nm] = @(fcs[i].index);
+            }
+        }
+        nm_air_metallib_free_function_constants(fcs);
+    }
+
+    std::map<uint32_t, NmAirFuncConstValue> byIdx;
+    SEL sIdx = NSSelectorFromString(@"index");
+    SEL sName = NSSelectorFromString(@"name");
+    SEL sType = NSSelectorFromString(@"dataType");
+    SEL sData = NSSelectorFromString(@"data");
+    auto record = [&](uint32_t idx, MTLDataType dt, const void *ptr) {
+        uint32_t airType = 0, airSize = 0;
+        if (!ptr || !cepheusMapMtlFcType(dt, &airType, &airSize) || airSize > sizeof(NmAirFuncConstValue::data)) return;
+        NmAirFuncConstValue e = {};
+        e.index = idx;
+        e.type = airType;
+        e.size = airSize;
+        memcpy(e.data, ptr, airSize);
+        byIdx[idx] = e;
+    };
+
+    SEL namSel = NSSelectorFromString(@"newNamedConstantArray");
+    if ([cv respondsToSelector:namSel]) {
+        NSArray *arr = CFBridgingRelease(((void *(*)(id, SEL))objc_msgSend)(cv, namSel));
+        for (id item in arr) {
+            if (![item respondsToSelector:sName] || ![item respondsToSelector:sType] || ![item respondsToSelector:sData]) continue;
+            NSString *nm = ((NSString *(*)(id, SEL))objc_msgSend)(item, sName);
+            NSNumber *idxNum = nm ? nameToIdx[nm] : nil;
+            if (!idxNum) continue;
+            record(idxNum.unsignedIntValue,
+                   ((MTLDataType (*)(id, SEL))objc_msgSend)(item, sType),
+                   ((const void *(*)(id, SEL))objc_msgSend)(item, sData));
+        }
+    }
+    SEL idxSel = NSSelectorFromString(@"newIndexedConstantArray");
+    if ([cv respondsToSelector:idxSel]) {
+        NSArray *arr = CFBridgingRelease(((void *(*)(id, SEL))objc_msgSend)(cv, idxSel));
+        for (id item in arr) {
+            if (![item respondsToSelector:sIdx] || ![item respondsToSelector:sType] || ![item respondsToSelector:sData]) continue;
+            NSUInteger idx = ((NSUInteger (*)(id, SEL))objc_msgSend)(item, sIdx);
+            if (declIdx.count > 0 && ![declIdx containsObject:@(idx)]) continue;
+            record((uint32_t)idx,
+                   ((MTLDataType (*)(id, SEL))objc_msgSend)(item, sType),
+                   ((const void *(*)(id, SEL))objc_msgSend)(item, sData));
+        }
+    }
+    out.reserve(byIdx.size());
+    for (const auto &kv : byIdx) out.push_back(kv.second);
+}
+
+@interface CepheusMetalLibrary : NSObject <MTLLibrary>
 @property (nonatomic, readonly, strong) CepheusMetalDevice *device;
 @property (nonatomic, readonly, strong) NSData *metallibData;
 @property (nonatomic, readonly, copy) NSArray<NSString *> *functionNames;
@@ -391,12 +653,55 @@ static int getMetalMode(void) {
     if (!functionName) return nil;
     NSNumber *stage = _stages[functionName];
     if (!stage) return nil;
-    return [[CepheusMetalFunction alloc] initWithDevice:_device metallib:_metallibData name:functionName stage:stage.unsignedIntValue];
+    if (_device->_liveMode) {
+        [_device klogf:"newFunction %s stage=%u", functionName.UTF8String, stage.unsignedIntValue];
+    }
+    return [[CepheusMetalFunction alloc] initWithDevice:_device metallib:_metallibData name:functionName stage:stage.unsignedIntValue constantValues:nil];
 }
+- (CepheusMetalFunction *)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)constantValues error:(NSError **)error {
+    if (!name) {
+        if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:NM_AIR_ERR_FUNCTION_NOT_FOUND userInfo:nil];
+        return nil;
+    }
+    NSNumber *stage = _stages[name];
+    if (!stage) {
+        if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:NM_AIR_ERR_FUNCTION_NOT_FOUND userInfo:@{NSLocalizedDescriptionKey: name}];
+        return nil;
+    }
+    if (_device->_liveMode) {
+        [_device klogf:"newFunction %s stage=%u fc=%d", name.UTF8String, stage.unsignedIntValue, constantValues ? 1 : 0];
+    }
+    return [[CepheusMetalFunction alloc] initWithDevice:_device metallib:_metallibData name:name stage:stage.unsignedIntValue constantValues:constantValues];
+}
+- (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)constantValues completionHandler:(void (^)(id<MTLFunction>, NSError *))completionHandler {
+    NSError *err = nil;
+    id<MTLFunction> fn = [self newFunctionWithName:name constantValues:constantValues error:&err];
+    if (completionHandler) completionHandler(fn, err);
+}
+- (CepheusMetalFunction *)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor error:(NSError **)error {
+    if (!descriptor || !descriptor.name) {
+        if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:NM_AIR_ERR_FUNCTION_NOT_FOUND userInfo:@{NSLocalizedDescriptionKey: @"MTLFunctionDescriptor missing name"}];
+        return nil;
+    }
+    if (descriptor.constantValues) {
+        return [self newFunctionWithName:descriptor.name constantValues:descriptor.constantValues error:error];
+    }
+    CepheusMetalFunction *fn = [self newFunctionWithName:descriptor.name];
+    if (!fn && error) {
+        *error = [NSError errorWithDomain:@"CepheusMetal" code:NM_AIR_ERR_FUNCTION_NOT_FOUND userInfo:@{NSLocalizedDescriptionKey: descriptor.name}];
+    }
+    return fn;
+}
+- (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor completionHandler:(void (^)(id<MTLFunction>, NSError *))completionHandler {
+    NSError *err = nil;
+    id<MTLFunction> fn = [self newFunctionWithDescriptor:descriptor error:&err];
+    if (completionHandler) completionHandler(fn, err);
+}
+CEPHEUS_SAFE_FORWARD(_device)
 @end
 
 /* ------------------- CepheusMetalComputePipelineState ------------------- */
-@interface CepheusMetalComputePipelineState : NSObject {
+@interface CepheusMetalComputePipelineState : NSObject <MTLComputePipelineState> {
 @public
     CepheusMetalBuffer *_shaderBO;
     uint32_t _instrlenBlocks;
@@ -431,11 +736,16 @@ static int getMetalMode(void) {
     }
     for (int k = 0; k < 32; ++k) _bufSlotMap[k] = (uint32_t)k;
 
+    std::vector<NmAirFuncConstValue> fcVals;
+    cepheusExtractFuncConstants(fn, fcVals);
+
     NmAirCompileRequest req = {};
     req.metallib_bytes = (const uint8_t *)fn.metallibData.bytes;
     req.metallib_size = fn.metallibData.length;
     req.function_name = fn.name.UTF8String;
     req.flags = NM_AIR_FLAG_BINDLESS;
+    req.func_constants = fcVals.empty() ? NULL : fcVals.data();
+    req.func_constant_count = (uint32_t)fcVals.size();
     if (ls && ls[0] && ls[1] && ls[2]) {
         req.local_size_override[0] = ls[0];
         req.local_size_override[1] = ls[1];
@@ -502,10 +812,11 @@ static int getMetalMode(void) {
     nm_air_shader_free(&sh);
     return self;
 }
+CEPHEUS_SAFE_FORWARD(_device)
 @end
 
 /* ------------------- CepheusMetalRenderPipelineState ------------------- */
-@interface CepheusMetalRenderPipelineState : NSObject {
+@interface CepheusMetalRenderPipelineState : NSObject <MTLRenderPipelineState> {
 @public
     CepheusMetalBuffer *_vsBO;
     CepheusMetalBuffer *_fsBO;
@@ -537,17 +848,25 @@ static int getMetalMode(void) {
         return nil;
     }
 
+    std::vector<NmAirFuncConstValue> vsFc, fsFc;
+    cepheusExtractFuncConstants(vsFn, vsFc);
+    cepheusExtractFuncConstants(fsFn, fsFc);
+
     NmAirCompileRequest vsReq = {};
     vsReq.metallib_bytes = (const uint8_t *)vsFn.metallibData.bytes;
     vsReq.metallib_size = vsFn.metallibData.length;
     vsReq.function_name = vsFn.name.UTF8String;
     vsReq.flags = NM_AIR_FLAG_BINDLESS;
+    vsReq.func_constants = vsFc.empty() ? NULL : vsFc.data();
+    vsReq.func_constant_count = (uint32_t)vsFc.size();
 
     NmAirCompileRequest fsReq = {};
     fsReq.metallib_bytes = (const uint8_t *)fsFn.metallibData.bytes;
     fsReq.metallib_size = fsFn.metallibData.length;
     fsReq.function_name = fsFn.name.UTF8String;
     fsReq.flags = NM_AIR_FLAG_BINDLESS;
+    fsReq.func_constants = fsFc.empty() ? NULL : fsFc.data();
+    fsReq.func_constant_count = (uint32_t)fsFc.size();
 
     NmAirCompiledShader vsSh = {}, fsSh = {};
     uint64_t t0 = nowMicros();
@@ -561,7 +880,9 @@ static int getMetalMode(void) {
     _compileMicros = nowMicros() - t0;
 
     if (st != NM_AIR_OK || !vsSh.ir3_bytes || !fsSh.ir3_bytes) {
-        NSString *msg = [NSString stringWithFormat:@"VS/FS compile/link failed status=%d", st];
+        const char *detail = vsSh.error_detail_utf8 ? vsSh.error_detail_utf8 :
+                             (fsSh.error_detail_utf8 ? fsSh.error_detail_utf8 : "");
+        NSString *msg = [NSString stringWithFormat:@"VS/FS compile/link failed status=%d (%s)", st, detail];
         nm_air_shader_free(&vsSh);
         nm_air_shader_free(&fsSh);
         if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:st userInfo:@{NSLocalizedDescriptionKey: msg}];
@@ -621,10 +942,11 @@ static int getMetalMode(void) {
     nm_air_shader_free(&fsSh);
     return self;
 }
+CEPHEUS_SAFE_FORWARD(_device)
 @end
 
 /* ----------------------------- CepheusMetalCommandBuffer ----------------------------- */
-@interface CepheusMetalBlitCommandEncoder : NSObject
+@interface CepheusMetalBlitCommandEncoder : NSObject <MTLBlitCommandEncoder>
 @property (nonatomic, copy) NSString *label;
 - (instancetype)initWithCommandBuffer:(CepheusMetalCommandBuffer *)cb;
 - (void)fillBuffer:(CepheusMetalBuffer *)buffer range:(NSRange)range value:(uint8_t)value;
@@ -638,7 +960,7 @@ static int getMetalMode(void) {
 - (void)endEncoding;
 @end
 
-@interface CepheusMetalComputeCommandEncoder : NSObject
+@interface CepheusMetalComputeCommandEncoder : NSObject <MTLComputeCommandEncoder>
 @property (nonatomic, copy) NSString *label;
 - (instancetype)initWithCommandBuffer:(CepheusMetalCommandBuffer *)cb;
 - (void)setComputePipelineState:(CepheusMetalComputePipelineState *)state;
@@ -647,7 +969,7 @@ static int getMetalMode(void) {
 - (void)endEncoding;
 @end
 
-@interface CepheusMetalRenderCommandEncoder : NSObject
+@interface CepheusMetalRenderCommandEncoder : NSObject <MTLRenderCommandEncoder>
 @property (nonatomic, copy) NSString *label;
 - (instancetype)initWithCommandBuffer:(CepheusMetalCommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)desc;
 - (void)setRenderPipelineState:(CepheusMetalRenderPipelineState *)state;
@@ -658,7 +980,7 @@ static int getMetalMode(void) {
 #define CEPHEUS_IB_MAX_DWORDS ((16384u - 64u) / 4u)
 #define CEPHEUS_IB_TS_OFFSET  (16384u - 64u)
 
-@interface CepheusMetalCommandBuffer : NSObject {
+@interface CepheusMetalCommandBuffer : NSObject <MTLCommandBuffer> {
 @public
     CepheusMetalBuffer *_ibBO;
     uint32_t _ibDwords;
@@ -666,7 +988,7 @@ static int getMetalMode(void) {
     NSMutableArray<void (^)(id)> *_handlers;
 }
 @property (nonatomic, readonly, strong) CepheusMetalDevice *device;
-@property (nonatomic, readonly, strong) CepheusMetalCommandQueue *commandQueue;
+@property (nonatomic, readonly, strong) id<MTLCommandQueue> commandQueue;
 @property (nonatomic, readonly) MTLCommandBufferStatus status;
 @property (nonatomic, readonly, strong) NSError *error;
 @property (nonatomic, readonly) uint32_t lastFence;
@@ -686,7 +1008,7 @@ static int getMetalMode(void) {
 - (void)keepAlive:(id)obj;
 @end
 
-@interface CepheusMetalCommandQueue : NSObject
+@interface CepheusMetalCommandQueue : NSObject <MTLCommandQueue>
 @property (nonatomic, readonly, strong) CepheusMetalDevice *device;
 @property (nonatomic, copy) NSString *label;
 - (instancetype)initWithDevice:(CepheusMetalDevice *)device;
@@ -761,9 +1083,13 @@ static int getMetalMode(void) {
         [_cb ibAdvance:dw];
     }
 }
+- (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
+    (void)texture;
+}
 - (void)endEncoding {
     _ended = YES;
 }
+CEPHEUS_SAFE_FORWARD(_cb.device)
 @end
 
 @implementation CepheusMetalComputeCommandEncoder {
@@ -842,6 +1168,7 @@ static int getMetalMode(void) {
 - (void)endEncoding {
     _ended = YES;
 }
+CEPHEUS_SAFE_FORWARD(_cb.device)
 @end
 
 @implementation CepheusMetalRenderCommandEncoder {
@@ -951,6 +1278,7 @@ static int getMetalMode(void) {
 - (void)endEncoding {
     _ended = YES;
 }
+CEPHEUS_SAFE_FORWARD(_cb.device)
 @end
 
 @implementation CepheusMetalCommandBuffer
@@ -1022,21 +1350,37 @@ static int getMetalMode(void) {
         [_handlers addObject:[block copy]];
     }
 }
+CEPHEUS_SAFE_FORWARD(_device)
 @end
 
-@implementation CepheusMetalCommandQueue
+@implementation CepheusMetalCommandQueue {
+    dispatch_queue_t _submissionQueue;
+    dispatch_queue_t _completionQueue;
+    NSUInteger _gpuPriority;
+}
 - (instancetype)initWithDevice:(CepheusMetalDevice *)device {
     self = [super init];
     if (!self) return nil;
     _device = device;
     return self;
 }
+- (BOOL)setGPUPriority:(NSUInteger)priority { _gpuPriority = priority; return YES; }
+- (BOOL)setGPUPriority:(NSUInteger)priority offset:(unsigned short)offset { (void)offset; _gpuPriority = priority; return YES; }
+- (NSUInteger)getGPUPriority { return _gpuPriority; }
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority { (void)priority; return YES; }
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority offset:(unsigned short)offset { (void)priority; (void)offset; return YES; }
+- (void)setSubmissionQueue:(dispatch_queue_t)queue { _submissionQueue = queue; }
+- (dispatch_queue_t)submissionQueue { return _submissionQueue; }
+- (dispatch_queue_t)commitQueue { return _submissionQueue; }
+- (void)setCompletionQueue:(dispatch_queue_t)queue { _completionQueue = queue; }
+- (dispatch_queue_t)completionQueue { return _completionQueue; }
 - (CepheusMetalCommandBuffer *)commandBuffer {
     return [[CepheusMetalCommandBuffer alloc] initWithQueue:self];
 }
 - (CepheusMetalCommandBuffer *)commandBufferWithUnretainedReferences {
     return [[CepheusMetalCommandBuffer alloc] initWithQueue:self];
 }
+CEPHEUS_SAFE_FORWARD(_device)
 @end
 
 /* ----------------------------- Stage 3 Acceptance Suite ----------------------------- */
@@ -1485,7 +1829,91 @@ static void runStage3Acceptance(CepheusMetalDevice *dev) {
 }
 
 /* ----------------------------- CepheusMetalDevice ----------------------------- */
+static CepheusMetalDevice *g_liveDev = nil;
+static void cepheusFmtAddr(char *out, size_t cap, uint64_t addr) {
+    Dl_info d = {};
+    if (addr && dladdr((const void *)addr, &d) && d.dli_fname) {
+        const char *img = strrchr(d.dli_fname, '/');
+        img = img ? img + 1 : d.dli_fname;
+        snprintf(out, cap, "%s:%s+0x%lx", img, d.dli_sname ?: "?",
+                 d.dli_saddr ? (unsigned long)(addr - (uint64_t)d.dli_saddr) : 0ul);
+    } else {
+        snprintf(out, cap, "0x%llx", (unsigned long long)addr);
+    }
+}
+static void cepheusCrashHandler(int sig, siginfo_t *info, void *uctx) {
+    ucontext_t *uc = (ucontext_t *)uctx;
+    uint64_t pc = 0, lr = 0, x0 = 0, x1 = 0, x2 = 0, x3 = 0, fp = 0;
+    if (uc && uc->uc_mcontext) {
+        const auto &ss = uc->uc_mcontext->__ss;
+        pc = ss.__pc; lr = ss.__lr; fp = ss.__fp;
+        x0 = ss.__x[0]; x1 = ss.__x[1]; x2 = ss.__x[2]; x3 = ss.__x[3];
+    }
+    if (g_liveDev) {
+        char bpc[96], blr[96];
+        cepheusFmtAddr(bpc, sizeof(bpc), pc);
+        cepheusFmtAddr(blr, sizeof(blr), lr);
+        [g_liveDev klogf:"SIG%d far=%p pc=%s lr=%s", sig, info ? info->si_addr : NULL, bpc, blr];
+        [g_liveDev klogf:"  x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx fp=0x%llx",
+         (unsigned long long)x0, (unsigned long long)x1,
+         (unsigned long long)x2, (unsigned long long)x3, (unsigned long long)fp];
+        if (x0 > 0x100000000ULL && x1 > 0x100000000ULL) {
+            const char *cname = object_getClassName((__bridge id)(void *)x0);
+            const char *sname = sel_getName((SEL)(void *)x1);
+            [g_liveDev klogf:"  cls(x0)=%.48s sel(x1)=%.64s", cname ?: "?", sname ?: "?"];
+        }
+        /* Walk 5 stack frames safely (within 1 MiB above fp) */
+        uint64_t cur = fp;
+        for (int f = 0; f < 5 && cur && (cur & 0x7) == 0 && cur >= fp && cur < fp + 0x100000; ++f) {
+            const uint64_t *fr = (const uint64_t *)cur;
+            uint64_t next = fr[0], ret = fr[1];
+            char br[96];
+            cepheusFmtAddr(br, sizeof(br), ret);
+            [g_liveDev klogf:"  bt[%d]=%s (0x%llx)", f, br, (unsigned long long)ret];
+            if (next <= cur) break;
+            cur = next;
+        }
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
 @implementation CepheusMetalDevice
+
++ (void)initialize {
+    if (self != [CepheusMetalDevice class]) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        struct Entry { const char *cls; const char *proto; };
+        const Entry entries[] = {
+            {"CepheusMetalDevice", "MTLDeviceSPI"},
+            {"CepheusMetalCommandQueue", "MTLCommandQueueSPI"},
+            {"CepheusMetalCommandBuffer", "MTLCommandBufferSPI"},
+            {"CepheusMetalBuffer", "MTLResourceSPI"},
+            {"CepheusMetalBuffer", "MTLBufferSPI"},
+            {"CepheusMetalTexture", "MTLResourceSPI"},
+            {"CepheusMetalTexture", "MTLTextureSPI"},
+            {"CepheusMetalRenderCommandEncoder", "MTLRenderCommandEncoderSPI"},
+            {"CepheusMetalComputeCommandEncoder", "MTLComputeCommandEncoderSPI"},
+            {"CepheusMetalBlitCommandEncoder", "MTLBlitCommandEncoderSPI"},
+            {"CepheusMetalRenderPipelineState", "MTLRenderPipelineStateSPI"},
+            {"CepheusMetalComputePipelineState", "MTLComputePipelineStateSPI"},
+            {"CepheusMetalSamplerState", "MTLSamplerStateSPI"},
+            {"CepheusMetalDepthStencilState", "MTLDepthStencilStateSPI"},
+            {"CepheusMetalFence", "MTLFenceSPI"},
+            {"CepheusMetalEvent", "MTLEventSPI"},
+            {"CepheusMetalSharedEvent", "MTLEventSPI"},
+            {"CepheusMetalSharedEvent", "MTLSharedEventSPI"},
+            {"CepheusMetalLibrary", "MTLLibrarySPI"},
+            {"CepheusMetalFunction", "MTLFunctionSPI"},
+        };
+        for (const Entry &e : entries) {
+            Class c = objc_getClass(e.cls);
+            Protocol *p = objc_getProtocol(e.proto);
+            if (c && p) class_addProtocol(c, p);
+        }
+    });
+}
 
 - (instancetype)initWithAcceleratorPort:(unsigned)port {
     self = [super init];
@@ -1506,13 +1934,23 @@ static void runStage3Acceptance(CepheusMetalDevice *dev) {
     NmAirStatus cst = nm_air_compiler_create(NM_AIR_CHIP_ADRENO_640, &_airCompiler);
     [self klogf:"air_compiler create status=%d has_mesa=%d",
      cst, _airCompiler ? nm_air_compiler_has_mesa_backend(_airCompiler) : 0];
+    _liveMode = (mode >= 3);
 
     static int s_tested = 0;
-    if (_ready && __sync_bool_compare_and_swap(&s_tested, 0, 1)) {
+
+    if (_ready && !_liveMode && __sync_bool_compare_and_swap(&s_tested, 0, 1)) {
         runStage3Acceptance(self);
     }
 
     if (mode >= 3 && _ready) {
+        g_liveDev = self;
+        struct sigaction sa = {};
+        sa.sa_sigaction = cepheusCrashHandler;
+        sa.sa_flags = SA_SIGINFO;
+        sigaction(SIGSEGV, &sa, NULL);
+        sigaction(SIGBUS, &sa, NULL);
+        sigaction(SIGABRT, &sa, NULL);
+        [self klogf:"LIVE cepheusmetal=3 returning CepheusMetalDevice"];
         return self;
     }
     [self closeConnection];
@@ -1610,22 +2048,154 @@ static void runStage3Acceptance(CepheusMetalDevice *dev) {
     return kr == KERN_SUCCESS;
 }
 
+- (void)logUnimp:(Class)cls sel:(SEL)sel {
+    cepheusLogUnimpOnce(self, cls, sel);
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {
+    NSMethodSignature *sig = [super methodSignatureForSelector:aSelector];
+    return sig ?: cepheusFallbackSig(aSelector);
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation {
+    if (_liveMode) {
+        [self logUnimp:[self class] sel:anInvocation.selector];
+    }
+    uint64_t zero = 0;
+    if (anInvocation.methodSignature.methodReturnLength > 0 &&
+        anInvocation.methodSignature.methodReturnLength <= sizeof(zero)) {
+        [anInvocation setReturnValue:&zero];
+    }
+}
+
 /* MTLDevice properties & factory methods */
+- (uint64_t)featureProfile { return 10002; }
+- (void)initLimits {
+    /* Populated via explicit max* getters below; avoid _MTLDevice base assertion. */
+}
+- (void)initFeatureQueries {}
+- (void)initGPUFamilySupport {}
+- (void)initWorkarounds {}
+- (NSUInteger)maxColorAttachments { return 8; }
+- (NSUInteger)maxVertexAttributes { return 31; }
+- (NSUInteger)maxVertexBuffers { return 31; }
+- (NSUInteger)maxFragmentBuffers { return 31; }
+- (NSUInteger)maxComputeBuffers { return 31; }
+- (NSUInteger)maxVertexTextures { return 31; }
+- (NSUInteger)maxFragmentTextures { return 128; }
+- (NSUInteger)maxComputeTextures { return 128; }
+- (NSUInteger)maxVertexSamplers { return 16; }
+- (NSUInteger)maxFragmentSamplers { return 16; }
+- (NSUInteger)maxComputeSamplers { return 16; }
+- (NSUInteger)maxComputeThreadgroupMemory { return 32768; }
+- (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
+- (NSUInteger)maxArgumentBufferSamplerCount { return 16; }
+- (NSUInteger)maxComputeLocalMemorySizes { return 32768; }
+- (NSUInteger)maxInterpolants { return 32; }
+- (NSUInteger)maxPointSize { return 511; }
+- (NSUInteger)maxLineWidth { return 1; }
+- (NSUInteger)maxVisibilityQueryOffset { return 0; }
+- (NSUInteger)maxTotalComputeThreadsPerThreadgroup { return 1024; }
 - (NSString *)name { return @"Qualcomm Adreno 640 (Cepheus)"; }
 - (uint64_t)registryID { return _registryID; }
 - (BOOL)hasUnifiedMemory { return YES; }
+- (BOOL)isBuiltIn { return YES; }
+- (BOOL)isSystemDefaultDevice { return YES; }
+- (uint64_t)cmdBufArgsSize { return 48; }
+- (BOOL)isLowPower { return NO; }
+- (BOOL)isHeadless { return NO; }
+- (BOOL)isRemovable { return NO; }
+- (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
 - (uint64_t)recommendedMaxWorkingSetSize { return 1024ULL * 1024ULL * 1024ULL; }
+- (NSUInteger)currentAllocatedSize { return 0; }
 - (NSUInteger)maxBufferLength { return 128ULL * 1024ULL * 1024ULL; }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes { return 16; }
+- (NSUInteger)iosurfaceTextureAlignmentBytes { return 16; }
+- (NSUInteger)deviceLinearTextureAlignmentBytes { return 64; }
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes { return 64; }
+- (NSUInteger)minBufferNoCopyAlignmentBytes { return 4096; }
+- (NSUInteger)minConstantBufferAlignmentBytes { return 64; }
+- (NSUInteger)minLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format { (void)format; return 64; }
+- (NSUInteger)linearTextureAlignmentBytes { return 64; }
+- (NSUInteger)linearTextureArrayAlignmentBytes { return 64; }
+- (NSUInteger)linearTextureArrayAlignmentSlice { return 64; }
+- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format { (void)format; return 64; }
+- (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format { (void)format; return 64; }
+- (NSUInteger)maxTextureWidth1D { return 16384; }
+- (NSUInteger)maxTextureWidth2D { return 16384; }
+- (NSUInteger)maxTextureHeight2D { return 16384; }
+- (NSUInteger)maxTextureDimensionCube { return 16384; }
+- (NSUInteger)maxTextureWidth3D { return 2048; }
+- (NSUInteger)maxTextureHeight3D { return 2048; }
+- (NSUInteger)maxTextureDepth3D { return 2048; }
+- (NSUInteger)maxTextureLayers { return 2048; }
+- (NSUInteger)maxTextureBufferWidth { return 65536; }
+- (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
+- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
+- (BOOL)areRasterOrderGroupsSupported { return NO; }
+- (BOOL)areBarycentricCoordsSupported { return YES; }
+- (BOOL)supportsShaderBarycentricCoordinates { return YES; }
+- (BOOL)supports32BitFloatFiltering { return YES; }
+- (BOOL)supports32BitMSAA { return YES; }
+- (BOOL)supportsQueryTextureLOD { return YES; }
+- (BOOL)supportsBCTextureCompression { return NO; }
+- (BOOL)supportsDynamicLibraries { return NO; }
+- (BOOL)supportsBinaryLibraries { return NO; }
+- (BOOL)supportsStatefulDynamicLibraries { return NO; }
+- (BOOL)supportsRaytracing { return NO; }
+- (BOOL)supportsFunctionPointers { return NO; }
+- (BOOL)supportsPrimitiveMotionBlur { return NO; }
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1; }
+- (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount { return sampleCount == 1; }
+- (BOOL)supportsSampleCount:(NSUInteger)sampleCount { return sampleCount == 1; }
+- (BOOL)supportsPrimitiveType:(MTLPrimitiveType)primitiveType { return primitiveType == MTLPrimitiveTypeTriangle; }
+- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint { (void)samplingPoint; return NO; }
+- (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)layerCount { (void)layerCount; return NO; }
+- (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
+    return featureSet <= 17;
+}
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
-    return gpuFamily == MTLGPUFamilyCommon1 || gpuFamily == MTLGPUFamilyApple1;
+    return gpuFamily == MTLGPUFamilyCommon1 || gpuFamily == MTLGPUFamilyApple1 || gpuFamily == MTLGPUFamilyApple2;
 }
 - (id)newCommandQueue {
-    return [[CepheusMetalCommandQueue alloc] initWithDevice:self];
+    id q = [[CepheusMetalCommandQueue alloc] initWithDevice:self];
+    if (_liveMode) [self klogf:"newCommandQueue -> %p (dev=%p)", q, self];
+    return q;
 }
 - (id)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCommandBufferCount {
-    (void)maxCommandBufferCount;
+    if (_liveMode) [self klogf:"newCommandQueueWithMaxCommandBufferCount:%lu", (unsigned long)maxCommandBufferCount];
     return [[CepheusMetalCommandQueue alloc] initWithDevice:self];
+}
+- (id)newCommandQueueWithDescriptor:(id)descriptor {
+    (void)descriptor;
+    return [self newCommandQueue];
+}
+- (id)newPipelineLibraryWithFilePath:(NSString *)filepath error:(NSError **)error {
+    if (_liveMode) [self klogf:"newPipelineLibraryWithFilePath:%s", filepath.UTF8String ?: "null"];
+    if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"pipeline library unsupported"}];
+    return nil;
+}
+- (id)newBinaryArchiveWithDescriptor:(id)descriptor error:(NSError **)error {
+    (void)descriptor;
+    if (_liveMode) [self klogf:"newBinaryArchiveWithDescriptor"];
+    if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"binary archive unsupported"}];
+    return nil;
+}
+- (id)newLibraryWithDescriptor:(id)descriptor error:(NSError **)error {
+    (void)descriptor;
+    if (_liveMode) [self klogf:"newLibraryWithDescriptor"];
+    if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"library descriptor unsupported"}];
+    return nil;
+}
+- (id)newLibraryWithDescriptorSPI:(id)descriptor error:(NSError **)error {
+    return [self newLibraryWithDescriptor:descriptor error:error];
+}
+- (id)newLibraryWithSource:(NSString *)source options:(id)options error:(NSError **)error {
+    (void)source; (void)options;
+    if (_liveMode) [self klogf:"newLibraryWithSource len=%lu", (unsigned long)source.length];
+    if (error) *error = [NSError errorWithDomain:@"CepheusMetal" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"source compilation unsupported"}];
+    return nil;
 }
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
     return [[CepheusMetalBuffer alloc] initWithDevice:self length:length options:options];
@@ -1638,13 +2208,71 @@ static void runStage3Acceptance(CepheusMetalDevice *dev) {
     return buf;
 }
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
+    if (_liveMode && descriptor) {
+        [self klogf:"newTexture %lux%lu fmt=%lu usage=0x%lx",
+         (unsigned long)descriptor.width, (unsigned long)descriptor.height,
+         (unsigned long)descriptor.pixelFormat, (unsigned long)descriptor.usage];
+    }
     return [[CepheusMetalTexture alloc] initWithDevice:self descriptor:descriptor];
 }
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane {
+    if (_liveMode && descriptor) {
+        [self klogf:"newTextureIOSurf %lux%lu fmt=%lu id=%u plane=%lu",
+         (unsigned long)descriptor.width, (unsigned long)descriptor.height,
+         (unsigned long)descriptor.pixelFormat, iosurface ? IOSurfaceGetID(iosurface) : 0u,
+         (unsigned long)plane];
+    }
     return [[CepheusMetalTexture alloc] initWithDevice:self descriptor:descriptor iosurface:iosurface plane:plane];
 }
+- (id)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor {
+    return [[CepheusMetalSamplerState alloc] initWithDevice:self descriptor:descriptor];
+}
+- (id)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)descriptor {
+    return [[CepheusMetalDepthStencilState alloc] initWithDevice:self descriptor:descriptor];
+}
+- (id)newFence {
+    return [[CepheusMetalFence alloc] initWithDevice:self];
+}
+- (id)newEvent {
+    return [[CepheusMetalEvent alloc] initWithDevice:self];
+}
+- (id)newEventWithOptions:(NSInteger)options {
+    (void)options;
+    return [self newEvent];
+}
+- (id)newSharedEvent {
+    return [[CepheusMetalSharedEvent alloc] initWithDevice:self];
+}
+- (id)newSharedEventWithOptions:(NSInteger)options {
+    (void)options;
+    return [self newSharedEvent];
+}
+- (id)newDefaultLibrary {
+    if (_liveMode) [self klogf:"newDefaultLibrary"];
+    return nil;
+}
+- (id)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
+    if (_liveMode) [self klogf:"newDefaultLibraryWithBundle:%s", bundle.bundleIdentifier.UTF8String ?: "null"];
+    NSURL *url = [bundle URLForResource:@"default" withExtension:@"metallib"];
+    return url ? [self newLibraryWithURL:url error:error] : nil;
+}
+- (id)newLibraryWithFile:(NSString *)filepath error:(NSError **)error {
+    if (_liveMode) [self klogf:"newLibraryWithFile:%s", filepath.UTF8String ?: "null"];
+    NSData *d = filepath ? [NSData dataWithContentsOfFile:filepath] : nil;
+    return [self newLibraryWithNSData:d error:error];
+}
+- (id)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
+    if (_liveMode) [self klogf:"newLibraryWithURL:%s", url.path.UTF8String ?: "null"];
+    NSData *d = url ? [NSData dataWithContentsOfURL:url] : nil;
+    return [self newLibraryWithNSData:d error:error];
+}
 - (id)newLibraryWithNSData:(NSData *)data error:(NSError **)error {
-    return [[CepheusMetalLibrary alloc] initWithDevice:self data:data error:error];
+    CepheusMetalLibrary *lib = [[CepheusMetalLibrary alloc] initWithDevice:self data:data error:error];
+    if (_liveMode) {
+        [self klogf:"newLibraryWithNSData len=%lu -> %p funcs=%lu",
+         (unsigned long)data.length, lib, (unsigned long)lib.functionNames.count];
+    }
+    return lib;
 }
 - (id)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
     if (!data) {
@@ -1658,10 +2286,76 @@ static void runStage3Acceptance(CepheusMetalDevice *dev) {
     return [self newLibraryWithNSData:ns error:error];
 }
 - (id)newComputePipelineStateWithFunction:(CepheusMetalFunction *)computeFunction error:(NSError **)error {
-    return [[CepheusMetalComputePipelineState alloc] initWithDevice:self function:computeFunction localSizeOverride:NULL error:error];
+    CepheusMetalComputePipelineState *pso = [[CepheusMetalComputePipelineState alloc] initWithDevice:self function:computeFunction localSizeOverride:NULL error:error];
+    if (_liveMode) {
+        [self klogf:"newComputePSO %s -> %s",
+         computeFunction.name.UTF8String ?: "null", pso ? "OK" : (error && *error ? (*error).localizedDescription.UTF8String : "FAIL")];
+    }
+    return pso;
+}
+- (id)newComputePipelineStateWithFunction:(CepheusMetalFunction *)computeFunction
+                                  options:(MTLPipelineOption)options
+                               reflection:(MTLComputePipelineReflection **)reflection
+                                    error:(NSError **)error {
+    (void)options;
+    if (reflection) *reflection = nil;
+    return [self newComputePipelineStateWithFunction:computeFunction error:error];
+}
+- (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                    options:(MTLPipelineOption)options
+                                 reflection:(MTLComputePipelineReflection **)reflection
+                                      error:(NSError **)error {
+    (void)options;
+    if (reflection) *reflection = nil;
+    return [self newComputePipelineStateWithFunction:(CepheusMetalFunction *)descriptor.computeFunction error:error];
+}
+- (void)newComputePipelineStateWithFunction:(CepheusMetalFunction *)computeFunction completionHandler:(void (^)(id<MTLComputePipelineState>, NSError *))completionHandler {
+    NSError *err = nil;
+    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction error:&err];
+    if (completionHandler) completionHandler(pso, err);
+}
+- (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor options:(MTLPipelineOption)options completionHandler:(void (^)(id<MTLComputePipelineState>, MTLComputePipelineReflection *, NSError *))completionHandler {
+    MTLComputePipelineReflection *refl = nil;
+    NSError *err = nil;
+    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor options:options reflection:&refl error:&err];
+    if (completionHandler) completionHandler(pso, refl, err);
 }
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error {
-    return [[CepheusMetalRenderPipelineState alloc] initWithDevice:self descriptor:descriptor error:error];
+    CepheusMetalRenderPipelineState *pso = [[CepheusMetalRenderPipelineState alloc] initWithDevice:self descriptor:descriptor error:error];
+    if (_liveMode) {
+        if (pso) {
+            [self klogf:"newRenderPSO vs=%s fs=%s -> OK (%lluus)",
+             descriptor.vertexFunction.name.UTF8String ?: "null",
+             descriptor.fragmentFunction.name.UTF8String ?: "null",
+             (unsigned long long)pso.compileMicros];
+        } else {
+            [self klogf:"newRenderPSO vs=%s fs=%s -> FAIL (%s)",
+             descriptor.vertexFunction.name.UTF8String ?: "null",
+             descriptor.fragmentFunction.name.UTF8String ?: "null",
+             (error && *error ? (*error).localizedDescription.UTF8String : "null")];
+        }
+    }
+    return pso;
+}
+- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                   options:(MTLPipelineOption)options
+                                reflection:(MTLRenderPipelineReflection **)reflection
+                                     error:(NSError **)error {
+    (void)options;
+    if (reflection) *reflection = nil;
+    return [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+}
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor completionHandler:(void (^)(id<MTLRenderPipelineState>, NSError *))completionHandler {
+    NSError *err = nil;
+    id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:&err];
+    if (completionHandler) completionHandler(pso, err);
+}
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options completionHandler:(void (^)(id<MTLRenderPipelineState>, MTLRenderPipelineReflection *, NSError *))completionHandler {
+    MTLRenderPipelineReflection *refl = nil;
+    NSError *err = nil;
+    id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor options:options reflection:&refl error:&err];
+    if (completionHandler) completionHandler(pso, refl, err);
 }
 
 @end
+#pragma clang diagnostic pop

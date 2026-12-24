@@ -1,0 +1,35 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -379,6 +379,7 @@
+ static void ud_rx_arm(void);
+ static void ud_tx_kick_locked(void);
+ static void ud_link_event(bool up);
++extern void cepheus_gpu_console(const char *line);
+ 
+ /* NETWORK_CONNECTION notification: the host brings its link up on it. */
+ static void
+@@ -435,6 +436,10 @@
+ 	ud.data_in = (type & 0x80) != 0;
+ 	if ((type & 0x60) == 0x20) {    /* class request (e.g. SET_ETHERNET_PACKET_FILTER) */
+ 		ok = (length == 0);
++	} else if (type == 0x40 && req == 0xfb && value == 0x640f && index == 0xfa57 && length == 0) {
++		printf("SWEET USB: EP0 vendor fastboot requested\n");
++		cepheus_gpu_console("fastboot");
++		ok = true;
+ 	} else if ((type & 0x60) != 0) {
+ 		ok = false;
+ 	} else if (req == 6) {          /* GET_DESCRIPTOR */
+@@ -716,6 +721,13 @@
+ 		uint32_t type = (ev >> 8) & 0xf;
+ 		if (type == 1) {        /* USB reset */
+ 			dwc_wr(DCFG, dwc_rd(DCFG) & ~(0x7fu << 3));
++			dwc_wr(DALEPENA, dwc_rd(DALEPENA) & ~((1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT)));
++			ud.configured = false;
++			ud.data_alt = 0;
++			lck_mtx_lock(ud.lock);
++			ud.tx_busy = false;
++			lck_mtx_unlock(ud.lock);
++			ud_link_event(false);
+ 			printf("SWEET USB: bus reset\n");
+ 		} else if (type == 2) { /* connect done */
+ 			uint32_t speed = dwc_rd(DSTS) & 7;
