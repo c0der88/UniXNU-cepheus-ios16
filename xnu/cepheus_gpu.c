@@ -1917,7 +1917,7 @@ au_gmu(const uint8_t *fw)
 static bool
 au_gx(void)
 {
-	static const uint32_t zero[1] = { 0 }, vote[3] = { 1, 1, 0 };       /* 257 MHz */
+	static const uint32_t zero[1] = { 0 }, vote[3] = { 4, 4, 0 };       /* 499.2 MHz */
 	static const struct au_step on[] = {
 		AU_WO(0x2c7e650, 1u << 30), AU_P(0x2c7e648, 1u << 31, 1u << 31, 100000), AU_WO(0x2c7e644, 1u << 31),
 		AU_P(AU_CORE(0x210), 0xfffffffe, 0, 1000),

@@ -784,9 +784,32 @@ struct a640_draw_params {
     uint32_t index_count;
     uint32_t first_index;
     uint32_t max_indices;
+    uint32_t skip_pre_inv;      /* 1 = skip pre-draw CCU invalidate + WFI (pipelined pass) */
+    uint32_t skip_post_flush;   /* 1 = skip post-draw CCU flush + WFI (flush at pass end) */
     uint64_t ts_gpu_va;
     uint32_t ts_val;
 };
+
+/*
+ * Emit PC_CCU_FLUSH_COLOR_TS (4 words) + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE.
+ * Needs cap >= 8 dwords.
+ */
+static inline uint32_t a640_emit_color_flush_wfi(
+    uint32_t *out, uint32_t cap, uint64_t ts_gpu_va, uint32_t ts_val)
+{
+    if (!out || cap < 8u) return 0u;
+    uint32_t i = 0;
+    if (ts_gpu_va != 0) {
+        out[i++] = a640_pm4_type7(0x46u, 4u);
+        out[i++] = 0x1du;                       /* PC_CCU_FLUSH_COLOR_TS */
+        out[i++] = (uint32_t)(ts_gpu_va & 0xffffffffull);
+        out[i++] = (uint32_t)(ts_gpu_va >> 32);
+        out[i++] = ts_val;
+        out[i++] = a640_pm4_type7(0x12u, 0u);   /* CP_WAIT_MEM_WRITES */
+    }
+    out[i++] = a640_pm4_type7(0x26u, 0u);       /* CP_WAIT_FOR_IDLE */
+    return i;
+}
 
 /*
  * Emit an Adreno 640 direct-render (RM6_DIRECT_RENDER, sysmem) 3D draw into
@@ -810,16 +833,18 @@ static inline uint32_t a640_emit_3d_draw_simple(
     const uint32_t H = p->height;
     const uint32_t br = ((H - 1u) << 16) | (W - 1u);
 
-    /* RM6_DIRECT_RENDER (1) + A640 1 MiB GMEM CCU + invalidate color & depth */
+    /* RM6_DIRECT_RENDER (1) + A640 1 MiB GMEM CCU + optional invalidate color & depth */
     out[i++] = a640_pm4_type7(0x65u, 1u);       /* CP_SET_MARKER */
     out[i++] = 1u;                              /* RM6_DIRECT_RENDER */
     out[i++] = a640_pm4_type4(0x8e07u, 1u);     /* RB_CCU_CNTL */
     out[i++] = 0x700d0400u;
-    out[i++] = a640_pm4_type7(0x46u, 1u);       /* CP_EVENT_WRITE */
-    out[i++] = 0x19u;                           /* PC_CCU_INVALIDATE_COLOR */
-    out[i++] = a640_pm4_type7(0x46u, 1u);       /* CP_EVENT_WRITE */
-    out[i++] = 0x18u;                           /* PC_CCU_INVALIDATE_DEPTH */
-    out[i++] = a640_pm4_type7(0x26u, 0u);       /* CP_WAIT_FOR_IDLE */
+    if (!p->skip_pre_inv) {
+        out[i++] = a640_pm4_type7(0x46u, 1u);   /* CP_EVENT_WRITE */
+        out[i++] = 0x19u;                       /* PC_CCU_INVALIDATE_COLOR */
+        out[i++] = a640_pm4_type7(0x46u, 1u);   /* CP_EVENT_WRITE */
+        out[i++] = 0x18u;                       /* PC_CCU_INVALIDATE_DEPTH */
+        out[i++] = a640_pm4_type7(0x26u, 0u);   /* CP_WAIT_FOR_IDLE */
+    }
 
     /* SP_UPDATE_CNTL (0xbb08) */
     out[i++] = a640_pm4_type4(0xbb08u, 1u);
@@ -1257,15 +1282,9 @@ static inline uint32_t a640_emit_3d_draw_simple(
     }
 
     /* Flush color cache TS (always 4 words!) + WAIT_MEM_WRITES + WFI */
-    if (p->ts_gpu_va != 0) {
-        out[i++] = a640_pm4_type7(0x46u, 4u);
-        out[i++] = 0x1du;                       /* PC_CCU_FLUSH_COLOR_TS */
-        out[i++] = (uint32_t)(p->ts_gpu_va & 0xffffffffull);
-        out[i++] = (uint32_t)(p->ts_gpu_va >> 32);
-        out[i++] = p->ts_val;
-        out[i++] = a640_pm4_type7(0x12u, 0u);
+    if (!p->skip_post_flush) {
+        i += a640_emit_color_flush_wfi(out + i, cap - i, p->ts_gpu_va, p->ts_val);
     }
-    out[i++] = a640_pm4_type7(0x26u, 0u);
     return i;
 }
 

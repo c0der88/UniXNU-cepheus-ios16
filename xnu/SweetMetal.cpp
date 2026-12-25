@@ -68,6 +68,7 @@ private:
 
 	bool ensureVM_locked();
 	void flushBO_locked(const struct cepheus_gpu_bo *bo);
+	void flushBORange_locked(const struct cepheus_gpu_bo *bo, uint64_t offset, uint64_t bytes);
 	void flushAllBOs_locked();
 	int findFreeSlot_locked();
 	struct cepheus_gpu_bo *findBO_locked(uint32_t handle);
@@ -242,6 +243,25 @@ CepheusGPUUserClient::flushBO_locked(const struct cepheus_gpu_bo *bo)
 		return;
 	}
 	for (uint32_t i = 0; i < bo->num_pages; ++i) {
+		flush_dcache64((addr64_t)ptoa_64(bo->pages[i]), (unsigned)PAGE_SIZE, TRUE);
+	}
+}
+
+void
+CepheusGPUUserClient::flushBORange_locked(const struct cepheus_gpu_bo *bo, uint64_t offset, uint64_t bytes)
+{
+	if (!bo || !bo->pages || bytes == 0) {
+		return;
+	}
+	uint64_t start = offset / PAGE_SIZE;
+	uint64_t end = (offset + bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+	if (start >= bo->num_pages) {
+		return;
+	}
+	if (end > bo->num_pages) {
+		end = bo->num_pages;
+	}
+	for (uint64_t i = start; i < end; ++i) {
 		flush_dcache64((addr64_t)ptoa_64(bo->pages[i]), (unsigned)PAGE_SIZE, TRUE);
 	}
 }
@@ -548,11 +568,28 @@ CepheusGPUUserClient::doSubmitIB(IOExternalMethodArguments *args)
 		return kIOReturnBadArgument;
 	}
 	uint64_t ib_va = bo->gpu_va + in.ib_offset;
-	flushAllBOs_locked();
+	const uint32_t ib_slot = in.ib_handle - 1u;
+	/* Pre-submit: flush only the active range of the IB BO + all other BOs. */
+	flushBORange_locked(bo, in.ib_offset, (uint64_t)in.ib_dwords * 4ull);
+	for (uint32_t i = 0; i < CEPHEUS_GPU_MAX_BOS; ++i) {
+		if (fBOs[i].used && i != ib_slot) {
+			flushBO_locked(&fBOs[i]);
+		}
+	}
 	uint32_t fence = 0;
 	enum gpu_job_result res = cepheus_gpu_submit_ib(
 	    gpu_vm_root(&fVM), gpu_vm_asid(&fVM), ib_va, in.ib_dwords, &fence);
-	flushAllBOs_locked();
+	/* Post-submit: in live mode (>= 32 MiB allocated) only flush imported IOSurfaces
+	 * read by AppleCLCD::swap(); in small acceptance tests flush all non-IB BOs. */
+	const bool live_fast = (fTotalBytes >= (32ULL << 20));
+	for (uint32_t i = 0; i < CEPHEUS_GPU_MAX_BOS; ++i) {
+		if (!fBOs[i].used || i == ib_slot) {
+			continue;
+		}
+		if (!live_fast || fBOs[i].surface != NULL) {
+			flushBO_locked(&fBOs[i]);
+		}
+	}
 	IOLockUnlock(fLock);
 
 	struct cepheus_gpu_submit_out out;

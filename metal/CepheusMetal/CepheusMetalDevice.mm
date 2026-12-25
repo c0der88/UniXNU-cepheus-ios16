@@ -1680,6 +1680,8 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
     BOOL _hasScissor;
     MTLScissorRect _scissor;
     float _blendColor[4];
+    BOOL _hasDrawn;
+    BOOL _rtDirty;
     BOOL _ended;
 }
 - (instancetype)initWithCommandBuffer:(CepheusMetalCommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)desc {
@@ -2235,11 +2237,28 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
     dp.ts_gpu_va = _cb->_ibBO.gpuAddress + CEPHEUS_IB_TS_OFFSET;
     dp.ts_val = 0x33445447u;
 
+    if (_cb.device->_liveMode) {
+        if (_pso->_fsFbFetchMask != 0u && _rtDirty) {
+            uint32_t frem = 0;
+            uint32_t *fp = [_cb ibWritePtr:&frem];
+            uint32_t fdw = a640_emit_color_flush_wfi(fp, frem, dp.ts_gpu_va, dp.ts_val);
+            [_cb ibAdvance:fdw];
+            _hasDrawn = NO;
+            _rtDirty = NO;
+        }
+        dp.skip_pre_inv = _hasDrawn ? 1u : 0u;
+        dp.skip_post_flush = 1u;
+    }
+
     uint32_t rem = 0;
     uint32_t *p = [_cb ibWritePtr:&rem];
     uint32_t dw = a640_emit_3d_draw_simple(p, rem, &dp);
     if (dw == 0) { logSkip("emit_0"); }
     [_cb ibAdvance:dw];
+    if (_cb.device->_liveMode && dw > 0) {
+        _hasDrawn = YES;
+        _rtDirty = YES;
+    }
 
     if (_cb.device->_liveMode && dw > 0) {
         static int s_drawCount = 0;
@@ -2280,6 +2299,14 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
                  indexed:YES indexType:indexType indexBuffer:(CepheusMetalBuffer *)indexBuffer indexBufferOffset:indexBufferOffset indexCount:indexCount];
 }
 - (void)endEncoding {
+    if (!_ended && _rtDirty) {
+        uint32_t rem = 0;
+        uint32_t *p = [_cb ibWritePtr:&rem];
+        uint64_t tsVA = _cb->_ibBO.gpuAddress + CEPHEUS_IB_TS_OFFSET;
+        uint32_t dw = a640_emit_color_flush_wfi(p, rem, tsVA, 0x33445447u);
+        [_cb ibAdvance:dw];
+        _rtDirty = NO;
+    }
     _ended = YES;
 }
 CEPHEUS_SAFE_FORWARD(_cb.device)
