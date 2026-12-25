@@ -655,11 +655,13 @@ static inline uint32_t a640_f32_bits(float v) {
 }
 
 struct a640_draw_params {
-    /* Render target (linear FMT6_8_8_8_8_UNORM) */
+    /* Render target (linear, default FMT6_8_8_8_8_UNORM) */
     uint64_t dst_gpu_va;
     uint32_t width;
     uint32_t height;
     uint32_t bytes_per_row;
+    uint32_t dst_fmt;           /* 0 = default FMT6_8_8_8_8_UNORM (0x30) */
+    uint32_t dst_srgb;          /* 1 = enable sRGB MRT0 */
     uint32_t color_swap;        /* 0=WZYX, 1=WXYZ (BGRA8 output) */
 
     /* Dynamic viewport & scissor (0 = default full target) */
@@ -678,6 +680,7 @@ struct a640_draw_params {
     uint32_t alpha_src_factor;
     uint32_t alpha_dst_factor;
     uint32_t alpha_blend_op;
+    float    blend_color[4];
 
     /* Bindless descriptor tables (0 = disabled) */
     uint64_t vs_desc_table_gpu_va; /* SP_GFX_BINDLESS_BASE[0] (desc_set=0) */
@@ -784,7 +787,7 @@ struct a640_draw_params {
 static inline uint32_t a640_emit_3d_draw_simple(
     uint32_t *out, uint32_t cap, const struct a640_draw_params *p)
 {
-    uint32_t need = 400u + p->vs_imm_word_count + p->fs_imm_word_count +
+    uint32_t need = 416u + p->vs_imm_word_count + p->fs_imm_word_count +
                     (p->vtx_buf_count * 6u) + (p->vtx_attr_count * 5u) +
                     ((p->vs_ubo_count + p->fs_ubo_count) * 6u) + 16u;
     if (!out || !p || cap < need || p->width == 0 || p->height == 0) return 0u;
@@ -838,10 +841,12 @@ static inline uint32_t a640_emit_3d_draw_simple(
     out[i++] = 0u;
     out[i++] = a640_pm4_type4(0x8890u, 1u);     /* RB_WINDOW_OFFSET */
     out[i++] = 0u;
+    const uint32_t dst_fmt = p->dst_fmt ? (p->dst_fmt & 0xffu) : 0x30u;
+    const uint32_t dst_srgb = p->dst_srgb ? 1u : 0u;
     out[i++] = a640_pm4_type4(0x880eu, 2u);     /* RB_DITHER_CNTL + RB_SRGB_CNTL */
-    out[i++] = 0u; out[i++] = 0u;
+    out[i++] = 0u; out[i++] = dst_srgb;
     out[i++] = a640_pm4_type4(0xa98au, 1u);     /* SP_SRGB_CNTL */
-    out[i++] = 0u;
+    out[i++] = dst_srgb;
 
     /* Viewport (Metal Y-up NDC -> Y-down framebuffer, Z 0..1) & scissors */
     float vx = p->has_viewport ? p->vp_x : 0.0f;
@@ -905,12 +910,17 @@ static inline uint32_t a640_emit_3d_draw_simple(
     out[i++] = a640_pm4_type4(0x8820u, 8u);     /* RB_MRT[0] */
     out[i++] = mrt_ctrl;                        /* CONTROL */
     out[i++] = blend_ctrl;                      /* BLEND_CONTROL */
-    out[i++] = 0x30u | ((p->color_swap & 3u) << 13); /* FMT6_8_8_8_8_UNORM | TILE6_LINEAR | swap */
+    out[i++] = dst_fmt | ((p->color_swap & 3u) << 13); /* BUF_INFO: TILE6_LINEAR | fmt | swap */
     out[i++] = p->bytes_per_row >> 6;           /* PITCH */
     out[i++] = (uint32_t)(((uint64_t)p->bytes_per_row * (uint64_t)H) >> 6); /* ARRAY_PITCH */
     out[i++] = (uint32_t)(p->dst_gpu_va & 0xffffffffull);
     out[i++] = (uint32_t)(p->dst_gpu_va >> 32);
     out[i++] = 0u;                              /* BASE_GMEM */
+    out[i++] = a640_pm4_type4(0x8860u, 4u);     /* RB_BLEND_CONSTANT_RED_FP32..ALPHA_FP32 */
+    out[i++] = a640_f32_bits(p->blend_color[0]);
+    out[i++] = a640_f32_bits(p->blend_color[1]);
+    out[i++] = a640_f32_bits(p->blend_color[2]);
+    out[i++] = a640_f32_bits(p->blend_color[3]);
     out[i++] = a640_pm4_type4(0x8865u, 1u);     /* RB_BLEND_CNTL: BLEND_READS_DEST | SAMPLE_MASK */
     out[i++] = b_en | (0xffffu << 16);
     out[i++] = a640_pm4_type4(0xa989u, 1u);     /* SP_BLEND_CNTL: ENABLE_BLEND */
@@ -922,8 +932,8 @@ static inline uint32_t a640_emit_3d_draw_simple(
     out[i++] = 0xfu;
     out[i++] = a640_pm4_type4(0xa98du, 1u);     /* SP_PS_MRT_CNTL */
     out[i++] = 1u;
-    out[i++] = a640_pm4_type4(0xa996u, 1u);     /* SP_PS_MRT[0]: FMT6_8_8_8_8_UNORM */
-    out[i++] = 0x30u;
+    out[i++] = a640_pm4_type4(0xa996u, 1u);     /* SP_PS_MRT[0] */
+    out[i++] = dst_fmt;
 
     /* VFD (vertex buffers + attributes + vertex_id/instance_id) */
     const uint32_t nattr = p->vtx_attr_count <= A640_MAX_VERTEX_ATTRS ? p->vtx_attr_count : A640_MAX_VERTEX_ATTRS;

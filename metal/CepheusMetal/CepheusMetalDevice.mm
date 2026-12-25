@@ -264,9 +264,9 @@ static BOOL cepheusMapTexFormat(MTLPixelFormat fmt, uint32_t *outFmt, uint32_t *
         case MTLPixelFormatA8Unorm:         f = 0x03u; sw = 0u; sr = 0u; break; /* FMT6_8_UNORM */
         case MTLPixelFormatRG8Unorm:        f = 0x0fu; sw = 0u; sr = 0u; break; /* FMT6_8_8_UNORM */
         case MTLPixelFormatRGB10A2Unorm:    f = 0x36u; sw = 0u; sr = 0u; break; /* FMT6_10_10_10_2_UNORM */
-        case 550:                           /* MTLPixelFormatBGRA10_XR-family 32bpp */
-        case MTLPixelFormatBGR10_XR:        f = 0x36u; sw = 1u; sr = 0u; break; /* FMT6_10_10_10_2_UNORM, WXYZ */
-        case MTLPixelFormatBGR10_XR_sRGB:   f = 0x36u; sw = 1u; sr = 1u; break;
+        case 550:                           /* AppleCLCD::swap() copies 'b3a8' verbatim as BGRA8 */
+        case MTLPixelFormatBGR10_XR:        f = 0x30u; sw = 1u; sr = 0u; break; /* FMT6_8_8_8_8_UNORM, WXYZ */
+        case MTLPixelFormatBGR10_XR_sRGB:   f = 0x30u; sw = 1u; sr = 1u; break;
         case MTLPixelFormatRGBA16Float:     f = 0x62u; sw = 0u; sr = 0u; break; /* FMT6_16_16_16_16_FLOAT */
         case MTLPixelFormatR16Float:        f = 0x17u; sw = 0u; sr = 0u; break; /* FMT6_16_FLOAT */
         case MTLPixelFormatRG16Float:       f = 0x45u; sw = 0u; sr = 0u; break; /* FMT6_16_16_FLOAT */
@@ -1645,6 +1645,7 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
     MTLViewport _viewport;
     BOOL _hasScissor;
     MTLScissorRect _scissor;
+    float _blendColor[4];
     BOOL _ended;
 }
 - (instancetype)initWithCommandBuffer:(CepheusMetalCommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)desc {
@@ -1658,8 +1659,7 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
         if (att0.loadAction == MTLLoadActionClear) {
             uint32_t rem = 0;
             uint32_t *p = [_cb ibWritePtr:&rem];
-            if (rem >= 48u && _rt0.bytesPerRow > 0 && (_rt0.bytesPerRow & 63u) == 0 &&
-                cepheusBytesPerPixel(_rt0.pixelFormat) == 4u) {
+            if (rem >= 48u && _rt0.bytesPerRow > 0 && (_rt0.bytesPerRow & 63u) == 0) {
                 auto clampU8 = [](double v) -> uint8_t {
                     if (v <= 0.0) return 0u;
                     if (v >= 1.0) return 255u;
@@ -1667,11 +1667,27 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
                 };
                 MTLClearColor cc = att0.clearColor;
                 uint64_t tsVA = _cb->_ibBO.gpuAddress + CEPHEUS_IB_TS_OFFSET;
-                uint32_t dw = a640_emit_2d_solid_fill(
-                    p, _rt0.gpuAddress, (uint32_t)_rt0.width, (uint32_t)_rt0.height, _rt0.bytesPerRow,
-                    clampU8(cc.blue), clampU8(cc.green), clampU8(cc.red), clampU8(cc.alpha),
-                    tsVA, 0x52454e44u);
-                [_cb ibAdvance:dw];
+                NSUInteger bpp = cepheusBytesPerPixel(_rt0.pixelFormat);
+                if (bpp == 4u) {
+                    BOOL isBGRA = (_rt0.pixelFormat == MTLPixelFormatBGRA8Unorm ||
+                                   _rt0.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ||
+                                   (NSUInteger)_rt0.pixelFormat == 550 ||
+                                   _rt0.pixelFormat == MTLPixelFormatBGR10_XR ||
+                                   _rt0.pixelFormat == MTLPixelFormatBGR10_XR_sRGB);
+                    uint8_t c0 = isBGRA ? clampU8(cc.blue) : clampU8(cc.red);
+                    uint8_t c1 = clampU8(cc.green);
+                    uint8_t c2 = isBGRA ? clampU8(cc.red) : clampU8(cc.blue);
+                    uint8_t c3 = clampU8(cc.alpha);
+                    uint32_t dw = a640_emit_2d_solid_fill(
+                        p, _rt0.gpuAddress, (uint32_t)_rt0.width, (uint32_t)_rt0.height, _rt0.bytesPerRow,
+                        c0, c1, c2, c3, tsVA, 0x52454e44u);
+                    [_cb ibAdvance:dw];
+                } else if (bpp == 1u) {
+                    uint8_t val = (_rt0.pixelFormat == MTLPixelFormatA8Unorm) ? clampU8(cc.alpha) : clampU8(cc.red);
+                    uint64_t sz = ((uint64_t)_rt0.bytesPerRow * (uint64_t)_rt0.height + 63ull) & ~63ull;
+                    uint32_t dw = a640_emit_2d_linear_fill(p, rem, _rt0.gpuAddress, sz, val, tsVA, 0x52454e44u);
+                    [_cb ibAdvance:dw];
+                }
             }
         }
     }
@@ -1823,7 +1839,11 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
 - (void)setFrontFacingWinding:(MTLWinding)winding { (void)winding; }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode { (void)fillMode; }
 - (void)setBlendColorRed:(float)red green:(float)green blue:(float)blue alpha:(float)alpha {
-    (void)red; (void)green; (void)blue; (void)alpha;
+    if (_ended) return;
+    _blendColor[0] = red;
+    _blendColor[1] = green;
+    _blendColor[2] = blue;
+    _blendColor[3] = alpha;
 }
 
 - (uint64_t)buildBindlessTableForStage:(BOOL)isFS {
@@ -1920,9 +1940,11 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
         logSkip("zero_vtx");
         return;
     }
+    uint32_t dstFmt = 0, dstSwap = 0, dstSrgb = 0;
     if (_rt0.gpuAddress == 0 || _rt0.width == 0 || _rt0.height == 0 ||
-        (_rt0.bytesPerRow & 63u) != 0 || cepheusBytesPerPixel(_rt0.pixelFormat) != 4u) {
-        logSkip("bad_rt0");
+        (_rt0.bytesPerRow & 63u) != 0 ||
+        !cepheusMapTexFormat(_rt0.pixelFormat, &dstFmt, &dstSwap, &dstSrgb)) {
+        logSkip("bad_rt0_fmt");
         return;
     }
 
@@ -1931,8 +1953,9 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
     dp.width = (uint32_t)_rt0.width;
     dp.height = (uint32_t)_rt0.height;
     dp.bytes_per_row = _rt0.bytesPerRow;
-    dp.color_swap = (_rt0.pixelFormat == MTLPixelFormatBGRA8Unorm ||
-                     _rt0.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB) ? 1u : 0u;
+    dp.dst_fmt = dstFmt;
+    dp.dst_srgb = dstSrgb;
+    dp.color_swap = dstSwap;
 
     if (_hasViewport) {
         dp.has_viewport = 1u;
@@ -1960,6 +1983,10 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
     dp.alpha_src_factor = _pso->_alphaSrc;
     dp.alpha_dst_factor = _pso->_alphaDst;
     dp.alpha_blend_op = _pso->_alphaOp;
+    dp.blend_color[0] = _blendColor[0];
+    dp.blend_color[1] = _blendColor[1];
+    dp.blend_color[2] = _blendColor[2];
+    dp.blend_color[3] = _blendColor[3];
 
     if (_pso->_vsUsesBindless) {
         dp.vs_desc_table_gpu_va = [self buildBindlessTableForStage:NO];
@@ -2154,6 +2181,7 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
 
     dp.prim_type = prim;
     dp.instance_count = instanceCount ? (uint32_t)instanceCount : 1u;
+    dp.first_vertex = (uint32_t)vertexStart;
     if (indexed) {
         [_cb keepAlive:indexBuffer];
         uint32_t esz = (indexType == MTLIndexTypeUInt32) ? 4u : 2u;
@@ -2166,7 +2194,6 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
         dp.max_indices = (uint32_t)(avail / esz);
         if (dp.max_indices < dp.index_count) dp.max_indices = dp.index_count;
     } else {
-        dp.first_vertex = (uint32_t)vertexStart;
         dp.vertex_count = (uint32_t)vertexCount;
     }
     dp.ts_gpu_va = _cb->_ibBO.gpuAddress + CEPHEUS_IB_TS_OFFSET;
@@ -2212,8 +2239,8 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
                  indexed:YES indexType:indexType indexBuffer:(CepheusMetalBuffer *)indexBuffer indexBufferOffset:indexBufferOffset indexCount:indexCount];
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexCount:(NSUInteger)indexCount indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset instanceCount:(NSUInteger)instanceCount baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance {
-    (void)baseVertex; (void)baseInstance;
-    [self emitDrawCommon:primitiveType vertexStart:0 vertexCount:0 instanceCount:instanceCount
+    (void)baseInstance;
+    [self emitDrawCommon:primitiveType vertexStart:(NSUInteger)baseVertex vertexCount:0 instanceCount:instanceCount
                  indexed:YES indexType:indexType indexBuffer:(CepheusMetalBuffer *)indexBuffer indexBufferOffset:indexBufferOffset indexCount:indexCount];
 }
 - (void)endEncoding {
