@@ -512,12 +512,22 @@ touch_fts(void)
 		    remaining * FTS_FIFO_EVENT_SIZE);
 		if (err) { return err; }
 	}
+	bool need_rescan = false;
 	for (unsigned i = 0; i <= remaining; ++i) {
 		const uint8_t *e = buf + i * FTS_FIFO_EVENT_SIZE;
 		if (e[0] == 0) { break; }
+		if (e[0] == 0x03 || e[0] == 0xf3) { need_rescan = true; }
 		if (cepheus_fts_event(&frame, e)) { return EIO; }
 	}
 	touch_report(frame.active, frame.x, frame.y);
+	if (need_rescan) {
+		const uint8_t scan[] = {0xa0, 0x00, 0x01};
+		int rerr = touch_msg(TOUCH_I2C_ADDR, scan, sizeof(scan), NULL, 0, false);
+		static unsigned rescan_logged;
+		if (rescan_logged++ < 8) {
+			printf("SWEET TOUCH (cepheus): re-armed active scan after reset/err=%d\n", rerr);
+		}
+	}
 	return 0;
 }
 
@@ -748,7 +758,7 @@ touch_thread(void *arg, wait_result_t result)
 	if (scan_error) { goto out; }
 	printf("SWEET TOUCH (cepheus): selected ST-FTS, %dx%d, poll=10ms irq-hint=%d\n",
 	    TOUCH_X_MAX, TOUCH_Y_MAX, st.irq_hint);
-	unsigned errors = 0, ticks = 0;
+	unsigned errors = 0, ticks = 0, idle_ticks = 0;
 	while (!st.dead) {
 		/* Optional IRQ hint still reads every 100 ms, and always while down. */
 		if (!st.irq_hint || st.active ||
@@ -769,6 +779,19 @@ touch_thread(void *arg, wait_result_t result)
 				}
 			} else {
 				errors = 0;
+			}
+		}
+		if (st.active != 0) {
+			idle_ticks = 0;
+		} else if (!st.dead && ++idle_ticks >= 500u) {
+			idle_ticks = 0;
+			const uint8_t scan[] = {0xa0, 0x00, 0x01};
+			int kerr = touch_msg(TOUCH_I2C_ADDR, scan, sizeof(scan), NULL, 0, false);
+			if (kerr) {
+				static unsigned keepalive_err_logged;
+				if (keepalive_err_logged++ < 8) {
+					printf("SWEET TOUCH (cepheus): keepalive scan err=%d\n", kerr);
+				}
 			}
 		}
 		touch_wait(10);
