@@ -27,7 +27,7 @@ enum cepheus_gpu_selector {
 	kCepheusGpuImportIOSurface  = 3,  /* in:  import_in, out: import_out */
 	kCepheusGpuSubmitIB         = 4,  /* in:  submit_ib_in, out: submit_out */
 	kCepheusGpuSubmitInlinePM4  = 5,  /* in:  uint32_t dwords[], out: submit_out */
-	kCepheusGpuSyncBO           = 6,  /* scalar in: [handle, op] */
+	kCepheusGpuSyncBO           = 6,  /* scalar in: [handle, op] or [handle, op, offset, length] */
 	kCepheusGpuLog              = 7,  /* in:  char msg[<=220] */
 	kCepheusGpuSelectorCount    = 8,
 };
@@ -42,6 +42,10 @@ enum cepheus_gpu_sync_op {
 	kCepheusGpuSyncCpuToGpu     = 0,
 	kCepheusGpuSyncGpuToCpu     = 1,
 	kCepheusGpuSyncBoth         = 2,
+};
+
+enum cepheus_gpu_bo_flags {
+	kCepheusGpuBoFlagExplicitSync = (1u << 0),
 };
 
 struct cepheus_gpu_info {

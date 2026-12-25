@@ -29,7 +29,7 @@ extern boolean_t pmap_valid_page(ppnum_t pn);
 extern int proc_selfpid(void);
 }
 
-#define CEPHEUS_GPU_MAX_BOS             256u
+#define CEPHEUS_GPU_MAX_BOS             512u
 #define CEPHEUS_GPU_MAX_BO_SIZE         (128ull << 20)   /* 128 MiB single BO */
 #define CEPHEUS_GPU_MAX_CLIENT_BYTES    (512ull << 20)   /* 512 MiB per client */
 #define CEPHEUS_GPU_VA_ALIGN            0x10000ull       /* 64 KiB alignment */
@@ -37,6 +37,7 @@ extern int proc_selfpid(void);
 struct cepheus_gpu_bo {
 	bool used;
 	bool is_surface;
+	bool explicit_sync;
 	uint32_t handle;
 	uint64_t gpu_va;
 	uint64_t aligned_size;
@@ -64,7 +65,7 @@ private:
 	bool fVMReady;
 	uint64_t fNextVA;
 	uint64_t fTotalBytes;
-	struct cepheus_gpu_bo fBOs[CEPHEUS_GPU_MAX_BOS];
+	struct cepheus_gpu_bo *fBOs;
 
 	bool ensureVM_locked();
 	void flushBO_locked(const struct cepheus_gpu_bo *bo);
@@ -159,8 +160,14 @@ CepheusGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 t
 	fVMReady = false;
 	fNextVA = CEPHEUS_GPU_VA_START;
 	fTotalBytes = 0;
+	fBOs = (struct cepheus_gpu_bo *)IOMalloc(sizeof(struct cepheus_gpu_bo) * CEPHEUS_GPU_MAX_BOS);
+	if (!fBOs) {
+		IOLockFree(fLock);
+		fLock = NULL;
+		return false;
+	}
 	bzero(&fVM, sizeof(fVM));
-	bzero(fBOs, sizeof(fBOs));
+	bzero(fBOs, sizeof(struct cepheus_gpu_bo) * CEPHEUS_GPU_MAX_BOS);
 	return true;
 }
 
@@ -173,9 +180,11 @@ CepheusGPUUserClient::start(IOService *provider)
 void
 CepheusGPUUserClient::cleanupAllBOs_locked()
 {
-	for (uint32_t i = 0; i < CEPHEUS_GPU_MAX_BOS; ++i) {
-		if (fBOs[i].used) {
-			(void)freeBO_locked(fBOs[i].handle);
+	if (fBOs) {
+		for (uint32_t i = 0; i < CEPHEUS_GPU_MAX_BOS; ++i) {
+			if (fBOs[i].used) {
+				(void)freeBO_locked(fBOs[i].handle);
+			}
 		}
 	}
 	if (fVMReady) {
@@ -214,6 +223,10 @@ CepheusGPUUserClient::stop(IOService *provider)
 void
 CepheusGPUUserClient::free()
 {
+	if (fBOs) {
+		IOFree(fBOs, sizeof(struct cepheus_gpu_bo) * CEPHEUS_GPU_MAX_BOS);
+		fBOs = NULL;
+	}
 	if (fLock) {
 		IOLockFree(fLock);
 		fLock = NULL;
@@ -467,6 +480,7 @@ CepheusGPUUserClient::doAllocBO(IOExternalMethodArguments *args)
 	struct cepheus_gpu_alloc_out out;
 	bzero(&out, sizeof(out));
 	if (ok) {
+		bo->explicit_sync = (in.flags & kCepheusGpuBoFlagExplicitSync) != 0;
 		out.handle = bo->handle;
 		out.gpu_va = bo->gpu_va;
 		out.aligned_size = bo->aligned_size;
@@ -569,10 +583,10 @@ CepheusGPUUserClient::doSubmitIB(IOExternalMethodArguments *args)
 	}
 	uint64_t ib_va = bo->gpu_va + in.ib_offset;
 	const uint32_t ib_slot = in.ib_handle - 1u;
-	/* Pre-submit: flush only the active range of the IB BO + all other BOs. */
+	/* Pre-submit: flush only the active range of the IB BO + non-explicit-sync BOs. */
 	flushBORange_locked(bo, in.ib_offset, (uint64_t)in.ib_dwords * 4ull);
 	for (uint32_t i = 0; i < CEPHEUS_GPU_MAX_BOS; ++i) {
-		if (fBOs[i].used && i != ib_slot) {
+		if (fBOs[i].used && i != ib_slot && !fBOs[i].explicit_sync) {
 			flushBO_locked(&fBOs[i]);
 		}
 	}
@@ -648,7 +662,11 @@ CepheusGPUUserClient::doSyncBO(IOExternalMethodArguments *args)
 		IOLockUnlock(fLock);
 		return kIOReturnNotFound;
 	}
-	flushBO_locked(bo);
+	if (args->scalarInputCount >= 4) {
+		flushBORange_locked(bo, args->scalarInput[2], args->scalarInput[3]);
+	} else {
+		flushBO_locked(bo);
+	}
 	IOLockUnlock(fLock);
 	return kIOReturnSuccess;
 }

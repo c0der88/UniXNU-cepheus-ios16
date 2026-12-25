@@ -145,9 +145,11 @@ def update_config(text: str, gpu_mode: int, metal_mode: int) -> str:
         raise SystemExit("expected 1 args line in unixnu.toml")
     tokens = [
         t for t in m.group(1).split()
-        if not t.startswith("cepheusgpu=") and not t.startswith("cepheusmetal=")
+        if not t.startswith("cepheusgpu=")
+        and not t.startswith("cepheusmetal=")
+        and not t.startswith("sweetfb_hz=")
     ]
-    tokens += [f"cepheusgpu={gpu_mode}", f"cepheusmetal={metal_mode}"]
+    tokens += [f"cepheusgpu={gpu_mode}", f"cepheusmetal={metal_mode}", "sweetfb_hz=60"]
     new_line = " ".join(tokens)
     if len(new_line) > 1000:
         raise SystemExit(f"args too long ({len(new_line)} > 1000)")

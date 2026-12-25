@@ -129,6 +129,8 @@ static int getMetalMode(void) {
 - (void)klogf:(const char *)fmt, ... __attribute__((format(printf, 1, 2)));
 - (void)logUnimp:(Class)cls sel:(SEL)sel;
 - (BOOL)allocBO:(NSUInteger)size handle:(uint32_t *)outHandle gpuVA:(uint64_t *)outVA alignedSize:(uint64_t *)outAligned;
+- (BOOL)allocBO:(NSUInteger)size flags:(uint32_t)flags handle:(uint32_t *)outHandle gpuVA:(uint64_t *)outVA alignedSize:(uint64_t *)outAligned;
+- (void)syncBO:(uint32_t)handle op:(uint32_t)op offset:(uint64_t)offset length:(uint64_t)length;
 - (BOOL)mapBO:(uint32_t)handle cpuVA:(void **)outCPU size:(uint64_t *)outSize;
 - (void)unmapAndFreeBO:(uint32_t)handle cpuVA:(void *)cpuVA;
 - (void)freeBO:(uint32_t)handle;
@@ -438,11 +440,15 @@ CEPHEUS_SAFE_FORWARD(_device)
 @property (nonatomic, readonly) MTLCPUCacheMode cpuCacheMode;
 @property (nonatomic, copy) NSString *label;
 - (instancetype)initWithDevice:(CepheusMetalDevice *)device length:(NSUInteger)length options:(MTLResourceOptions)options;
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device length:(NSUInteger)length options:(MTLResourceOptions)options boFlags:(uint32_t)boFlags;
 - (void)didModifyRange:(NSRange)range;
 @end
 
 @implementation CepheusMetalBuffer
 - (instancetype)initWithDevice:(CepheusMetalDevice *)device length:(NSUInteger)length options:(MTLResourceOptions)options {
+    return [self initWithDevice:device length:length options:options boFlags:0];
+}
+- (instancetype)initWithDevice:(CepheusMetalDevice *)device length:(NSUInteger)length options:(MTLResourceOptions)options boFlags:(uint32_t)boFlags {
     self = [super init];
     if (!self) return nil;
     _device = device;
@@ -451,7 +457,7 @@ CEPHEUS_SAFE_FORWARD(_device)
     _storageMode = (MTLStorageMode)((options >> MTLResourceStorageModeShift) & 0xf);
     _cpuCacheMode = (MTLCPUCacheMode)(options & 0xf);
     uint64_t mapSize = 0;
-    if (![device allocBO:length handle:&_boHandle gpuVA:&_gpuAddress alignedSize:&_alignedSize]) {
+    if (![device allocBO:length flags:boFlags handle:&_boHandle gpuVA:&_gpuAddress alignedSize:&_alignedSize]) {
         return nil;
     }
     if (![device mapBO:_boHandle cpuVA:&_contents size:&mapSize]) {
@@ -603,7 +609,7 @@ static BOOL cepheusMapMtlFcType(MTLDataType dt, uint32_t *outType, uint32_t *out
     _bytesPerRow = (uint32_t)(((_width * bpp) + 63u) & ~63u);
     uint64_t need = (uint64_t)_bytesPerRow * (uint64_t)(_height ? _height : 1u) * (uint64_t)(_depth ? _depth : 1u);
     if (need == 0) need = 16384;
-    if (![device allocBO:need handle:&_boHandle gpuVA:&_gpuAddress alignedSize:&_alignedSize]) {
+    if (![device allocBO:need flags:kCepheusGpuBoFlagExplicitSync handle:&_boHandle gpuVA:&_gpuAddress alignedSize:&_alignedSize]) {
         return nil;
     }
     uint64_t mapSize = 0;
@@ -714,7 +720,17 @@ static BOOL cepheusMapMtlFcType(MTLDataType dt, uint32_t *outType, uint32_t *out
             memcpy(dst + dstOff, (const uint8_t *)bytes + y * bpr, rowBytes);
         }
     }
-    if (_iosurface) IOSurfaceUnlock(_iosurface, 0, NULL);
+    if (_iosurface) {
+        IOSurfaceUnlock(_iosurface, 0, NULL);
+    } else if (_bytesPerRow > 0 && region.size.height > 0) {
+        CepheusMetalTexture *root = self;
+        while (!root.boHandle && root.parentTexture) root = root.parentTexture;
+        if (root.boHandle) {
+            [_device syncBO:root.boHandle op:kCepheusGpuSyncCpuToGpu
+                     offset:(uint64_t)region.origin.y * _bytesPerRow
+                     length:(uint64_t)region.size.height * _bytesPerRow];
+        }
+    }
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bpr fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level {
     (void)level;
@@ -723,6 +739,15 @@ static BOOL cepheusMapMtlFcType(MTLDataType dt, uint32_t *outType, uint32_t *out
         IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, NULL);
         src = (const uint8_t *)IOSurfaceGetBaseAddress(_iosurface);
     } else {
+        if (_bytesPerRow > 0 && region.size.height > 0) {
+            CepheusMetalTexture *root = self;
+            while (!root.boHandle && root.parentTexture) root = root.parentTexture;
+            if (root.boHandle) {
+                [_device syncBO:root.boHandle op:kCepheusGpuSyncGpuToCpu
+                         offset:(uint64_t)region.origin.y * _bytesPerRow
+                         length:(uint64_t)region.size.height * _bytesPerRow];
+            }
+        }
         src = (const uint8_t *)_cpuBase;
     }
     if (src && bytes && _bytesPerRow > 0) {
@@ -1425,7 +1450,7 @@ CEPHEUS_SAFE_FORWARD(_device)
 #define CEPHEUS_IB_BYTES      1048576u
 #define CEPHEUS_IB_MAX_DWORDS ((CEPHEUS_IB_BYTES - 64u) / 4u)
 #define CEPHEUS_IB_TS_OFFSET  (CEPHEUS_IB_BYTES - 64u)
-#define CEPHEUS_SCRATCH_BYTES (4u * 1024u * 1024u)
+#define CEPHEUS_SCRATCH_BYTES (512u * 1024u)
 
 @interface CepheusMetalCommandBuffer : NSObject <MTLCommandBuffer> {
 @public
@@ -2322,7 +2347,7 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
     _retained = [NSMutableArray array];
     _handlers = [NSMutableArray array];
     _schedHandlers = [NSMutableArray array];
-    _ibBO = [[CepheusMetalBuffer alloc] initWithDevice:_device length:CEPHEUS_IB_BYTES options:MTLResourceStorageModeShared];
+    _ibBO = [[CepheusMetalBuffer alloc] initWithDevice:_device length:CEPHEUS_IB_BYTES options:MTLResourceStorageModeShared boFlags:kCepheusGpuBoFlagExplicitSync];
     if (!_ibBO) return nil;
     return self;
 }
@@ -2342,9 +2367,12 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
     if (!len) return NULL;
     if (align < 16) align = 16;
     size_t alignedOff = (_scratchOff + align - 1u) & ~(align - 1u);
-    if (!_scratchBO || alignedOff + len > CEPHEUS_SCRATCH_BYTES) {
+    if (!_scratchBO || alignedOff + len > _scratchBO.length) {
+        if (_scratchBO && _scratchOff > 0) {
+            [_device syncBO:_scratchBO.boHandle op:kCepheusGpuSyncCpuToGpu offset:0 length:_scratchOff];
+        }
         size_t allocSz = len > CEPHEUS_SCRATCH_BYTES ? ((len + 4095u) & ~4095u) : CEPHEUS_SCRATCH_BYTES;
-        CepheusMetalBuffer *b = [[CepheusMetalBuffer alloc] initWithDevice:_device length:allocSz options:MTLResourceStorageModeShared];
+        CepheusMetalBuffer *b = [[CepheusMetalBuffer alloc] initWithDevice:_device length:allocSz options:MTLResourceStorageModeShared boFlags:kCepheusGpuBoFlagExplicitSync];
         if (!b || !b.contents) return NULL;
         [_retained addObject:b];
         _scratchBO = b;
@@ -2411,6 +2439,9 @@ CEPHEUS_SAFE_FORWARD(_cb.device)
     BOOL ok = YES;
     _gpuStartTime = (CFTimeInterval)nowMicros() * 1e-6;
     if (_ibDwords > 0) {
+        if (_scratchBO && _scratchOff > 0) {
+            [_device syncBO:_scratchBO.boHandle op:kCepheusGpuSyncCpuToGpu offset:0 length:_scratchOff];
+        }
         ok = [_device submitIB:_ibBO.boHandle offset:0 dwords:_ibDwords
                       outFence:&_lastFence outStatus:&_lastStatus] &&
              (_lastStatus == kCepheusGpuStatusOK);
@@ -3220,12 +3251,11 @@ static void cepheusCrashHandler(int sig, siginfo_t *info, void *uctx) {
     if (padLen > kSlabBytes) return NO;
     [_shaderSlabLock lock];
     if (!_shaderSlabBO || _shaderSlabOff + padLen > kSlabBytes) {
-        CepheusMetalBuffer *b = [[CepheusMetalBuffer alloc] initWithDevice:self length:kSlabBytes options:MTLResourceStorageModeShared];
+        CepheusMetalBuffer *b = [[CepheusMetalBuffer alloc] initWithDevice:self length:kSlabBytes options:MTLResourceStorageModeShared boFlags:kCepheusGpuBoFlagExplicitSync];
         if (!b || !b.contents) {
             [_shaderSlabLock unlock];
             return NO;
         }
-        memset(b.contents, 0, kSlabBytes);
         _shaderSlabBO = b;
         _shaderSlabOff = 0;
     }
@@ -3268,7 +3298,11 @@ static void cepheusCrashHandler(int sig, siginfo_t *info, void *uctx) {
 }
 
 - (BOOL)allocBO:(NSUInteger)size handle:(uint32_t *)outHandle gpuVA:(uint64_t *)outVA alignedSize:(uint64_t *)outAligned {
-    struct cepheus_gpu_alloc_in ain = { .size = size, .flags = 0, .reserved = 0 };
+    return [self allocBO:size flags:0 handle:outHandle gpuVA:outVA alignedSize:outAligned];
+}
+
+- (BOOL)allocBO:(NSUInteger)size flags:(uint32_t)flags handle:(uint32_t *)outHandle gpuVA:(uint64_t *)outVA alignedSize:(uint64_t *)outAligned {
+    struct cepheus_gpu_alloc_in ain = { .size = size, .flags = flags, .reserved = 0 };
     struct cepheus_gpu_alloc_out aout = {};
     size_t outLen = sizeof(aout);
     if (_ik.callStruct(_conn, kCepheusGpuAllocBO, &ain, sizeof(ain), &aout, &outLen) != KERN_SUCCESS) return NO;
@@ -3276,6 +3310,13 @@ static void cepheusCrashHandler(int sig, siginfo_t *info, void *uctx) {
     if (outVA) *outVA = aout.gpu_va;
     if (outAligned) *outAligned = aout.aligned_size;
     return YES;
+}
+
+- (void)syncBO:(uint32_t)handle op:(uint32_t)op offset:(uint64_t)offset length:(uint64_t)length {
+    if (handle && length && _conn && _ik.callScalar) {
+        uint64_t args[4] = { handle, op, offset, length };
+        _ik.callScalar(_conn, kCepheusGpuSyncBO, args, 4, NULL, NULL);
+    }
 }
 
 - (BOOL)mapBO:(uint32_t)handle cpuVA:(void **)outCPU size:(uint64_t *)outSize {
@@ -3731,6 +3772,7 @@ static BOOL cepheusSupportsFeatureSet(NSUInteger featureSet) {
         obj->_gpuVA = va;
         obj->_len = sh.ir3_byte_count;
         memcpy(cpu, sh.ir3_bytes, sh.ir3_byte_count);
+        [self syncBO:holder.boHandle op:kCepheusGpuSyncCpuToGpu offset:(va - holder.gpuAddress) length:sh.ir3_byte_count];
     } else {
         NSUInteger boLen = sh.ir3_byte_count < 16384 ? 16384 : ((sh.ir3_byte_count + 4095u) & ~4095u);
         obj->_bo = [[CepheusMetalBuffer alloc] initWithDevice:self length:boLen options:MTLResourceStorageModeShared];
