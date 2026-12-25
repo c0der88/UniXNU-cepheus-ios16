@@ -260,8 +260,8 @@ static BOOL cepheusMapTexFormat(MTLPixelFormat fmt, uint32_t *outFmt, uint32_t *
         case MTLPixelFormatBGRA8Unorm_sRGB: f = 0x30u; sw = 1u; sr = 1u; break;
         case MTLPixelFormatRGBA8Unorm:      f = 0x30u; sw = 0u; sr = 0u; break; /* FMT6_8_8_8_8_UNORM, WZYX */
         case MTLPixelFormatRGBA8Unorm_sRGB: f = 0x30u; sw = 0u; sr = 1u; break;
-        case MTLPixelFormatR8Unorm:
-        case MTLPixelFormatA8Unorm:         f = 0x03u; sw = 0u; sr = 0u; break; /* FMT6_8_UNORM */
+        case MTLPixelFormatA8Unorm:         f = 0x02u; sw = 0u; sr = 0u; break; /* FMT6_A8_UNORM */
+        case MTLPixelFormatR8Unorm:         f = 0x03u; sw = 0u; sr = 0u; break; /* FMT6_8_UNORM */
         case MTLPixelFormatRG8Unorm:        f = 0x0fu; sw = 0u; sr = 0u; break; /* FMT6_8_8_UNORM */
         case MTLPixelFormatRGB10A2Unorm:    f = 0x36u; sw = 0u; sr = 0u; break; /* FMT6_10_10_10_2_UNORM */
         case 550:                           /* AppleCLCD::swap() copies 'b3a8' verbatim as BGRA8 */
@@ -753,7 +753,21 @@ static BOOL cepheusMapMtlFcType(MTLDataType dt, uint32_t *outType, uint32_t *out
         a640_pack_null_tex_desc(out);
         return NO;
     }
-    a640_pack_tex2d_desc(_gpuAddress, (uint32_t)_width, (uint32_t)_height, _bytesPerRow, fmt, sw, sr, out);
+    uint8_t swizW = 3u; /* A6XX_TEX_W */
+    switch (_pixelFormat) {
+        case MTLPixelFormatR8Unorm:
+        case MTLPixelFormatRG8Unorm:
+        case MTLPixelFormatR16Float:
+        case MTLPixelFormatRG16Float:
+        case MTLPixelFormatR32Float:
+        case MTLPixelFormatRG32Float:
+            swizW = 5u; /* A6XX_TEX_ONE for non-alpha R/RG formats (Mesa fd6_view.cc) */
+            break;
+        default:
+            break;
+    }
+    a640_pack_tex2d_desc_swiz(_gpuAddress, (uint32_t)_width, (uint32_t)_height, _bytesPerRow,
+                              fmt, sw, sr, 0u, 1u, 2u, swizW, out);
     return YES;
 }
 - (void)dealloc {
@@ -1535,6 +1549,39 @@ CEPHEUS_SAFE_FORWARD(_device)
             tsVA, 0x12345678u);
         [_cb ibAdvance:dw];
     }
+}
+- (void)copyFromBuffer:(CepheusMetalBuffer *)sourceBuffer sourceOffset:(NSUInteger)sourceOffset
+   sourceBytesPerRow:(NSUInteger)sourceBytesPerRow sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+          sourceSize:(MTLSize)sourceSize toTexture:(CepheusMetalTexture *)destinationTexture
+    destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
+   destinationOrigin:(MTLOrigin)destinationOrigin {
+    (void)sourceBytesPerImage; (void)destinationSlice;
+    if (_ended || !sourceBuffer || !destinationTexture || !sourceBuffer.contents ||
+        sourceSize.width == 0 || sourceSize.height == 0) return;
+    [_cb keepAlive:sourceBuffer];
+    [_cb keepAlive:destinationTexture];
+    NSUInteger bpp = cepheusBytesPerPixel(destinationTexture.pixelFormat);
+    NSUInteger rowBytes = sourceBytesPerRow ? sourceBytesPerRow : (sourceSize.width * bpp);
+    const uint8_t *src = (const uint8_t *)sourceBuffer.contents + sourceOffset;
+    if (sourceOffset < sourceBuffer.length) {
+        [destinationTexture replaceRegion:MTLRegionMake2D(destinationOrigin.x, destinationOrigin.y,
+                                                          sourceSize.width, sourceSize.height)
+                              mipmapLevel:destinationLevel
+                                withBytes:src
+                              bytesPerRow:rowBytes];
+    }
+}
+- (void)copyFromBuffer:(CepheusMetalBuffer *)sourceBuffer sourceOffset:(NSUInteger)sourceOffset
+   sourceBytesPerRow:(NSUInteger)sourceBytesPerRow sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+          sourceSize:(MTLSize)sourceSize toTexture:(CepheusMetalTexture *)destinationTexture
+    destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
+   destinationOrigin:(MTLOrigin)destinationOrigin options:(MTLBlitOption)options {
+    (void)options;
+    [self copyFromBuffer:sourceBuffer sourceOffset:sourceOffset
+       sourceBytesPerRow:sourceBytesPerRow sourceBytesPerImage:sourceBytesPerImage
+              sourceSize:sourceSize toTexture:destinationTexture
+        destinationSlice:destinationSlice destinationLevel:destinationLevel
+       destinationOrigin:destinationOrigin];
 }
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
     (void)texture;

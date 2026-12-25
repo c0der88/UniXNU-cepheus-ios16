@@ -374,16 +374,21 @@ static inline void a640_pack_null_tex_desc(uint32_t out[16]) {
  * For BGRA8Unorm: a6xx_fmt = 0x30 (FMT6_8_8_8_8_UNORM), color_swap = 1 (WXYZ).
  * For RGBA8Unorm: a6xx_fmt = 0x30 (FMT6_8_8_8_8_UNORM), color_swap = 0 (WZYX).
  */
-static inline void a640_pack_tex2d_desc(
+static inline void a640_pack_tex2d_desc_swiz(
     uint64_t gpu_va, uint32_t width, uint32_t height, uint32_t bytes_per_row,
-    uint32_t a6xx_fmt, uint32_t color_swap, uint32_t srgb, uint32_t out[16])
+    uint32_t a6xx_fmt, uint32_t color_swap, uint32_t srgb,
+    uint8_t swiz_x, uint8_t swiz_y, uint8_t swiz_z, uint8_t swiz_w,
+    uint32_t out[16])
 {
     for (int k = 0; k < 16; ++k) out[k] = 0u;
     const uint64_t base = gpu_va & ~0x1full;
     const uint32_t layer_sz = ((bytes_per_row * height) + 4095u) >> 12;
-    /* TILE_MODE=0 (linear), optional SRGB, SWIZ=X,Y,Z,W, MIPLVLS=0, SAMPLES=0, FMT, SWAP */
+    /* TILE_MODE=0 (linear), optional SRGB, SWIZ, MIPLVLS=0, SAMPLES=0, FMT, SWAP */
     out[0] = (srgb ? (1u << 2) : 0u) |
-             (0u << 4) | (1u << 7) | (2u << 10) | (3u << 13) |
+             (((uint32_t)swiz_x & 7u) << 4) |
+             (((uint32_t)swiz_y & 7u) << 7) |
+             (((uint32_t)swiz_z & 7u) << 10) |
+             (((uint32_t)swiz_w & 7u) << 13) |
              ((a6xx_fmt & 0xffu) << 22) |
              ((color_swap & 3u) << 30);
     out[1] = (width & 0x7fffu) | ((height & 0x7fffu) << 15);
@@ -392,6 +397,14 @@ static inline void a640_pack_tex2d_desc(
     out[3] = layer_sz & 0x7fffffu;
     out[4] = (uint32_t)(base & 0xffffffe0ull);
     out[5] = (uint32_t)((base >> 32) & 0x1ffffull) | (1u << 17); /* DEPTH=1 */
+}
+
+static inline void a640_pack_tex2d_desc(
+    uint64_t gpu_va, uint32_t width, uint32_t height, uint32_t bytes_per_row,
+    uint32_t a6xx_fmt, uint32_t color_swap, uint32_t srgb, uint32_t out[16])
+{
+    a640_pack_tex2d_desc_swiz(gpu_va, width, height, bytes_per_row,
+                              a6xx_fmt, color_swap, srgb, 0u, 1u, 2u, 3u, out);
 }
 
 /*
